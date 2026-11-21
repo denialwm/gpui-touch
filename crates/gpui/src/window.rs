@@ -1277,6 +1277,9 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// How many screen units one of this window's own is: [`app_zoom`] when
+    /// it opened.
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -1586,6 +1589,54 @@ pub(crate) struct ElementStateBox {
     pub(crate) type_name: &'static str,
 }
 
+/// The zoom of windows opened from now on, as `f32` bits: 1.0.
+static APP_ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// Lays out the contents of every window opened after this call in units
+/// `zoom` screen units large: below 1 the app comes out smaller, above 1
+/// larger. It still draws at the screen's full resolution. Sizes, positions
+/// and input the window exchanges with the platform are converted, so the
+/// app sees only its own units. Values that are not finite and positive are
+/// ignored.
+pub fn set_app_zoom(zoom: f32) {
+    if zoom.is_finite() && zoom > 0.0 {
+        APP_ZOOM.store(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The zoom [`set_app_zoom`] set, 1 until it is called.
+pub fn app_zoom() -> f32 {
+    f32::from_bits(APP_ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn zoom_point(point: Point<Pixels>, by: f32) -> Point<Pixels> {
+    point.map(|value| value * by)
+}
+
+fn zoom_size(size: Size<Pixels>, by: f32) -> Size<Pixels> {
+    size.map(|value| value * by)
+}
+
+fn zoom_bounds(bounds: Bounds<Pixels>, by: f32) -> Bounds<Pixels> {
+    Bounds {
+        origin: zoom_point(bounds.origin, by),
+        size: zoom_size(bounds.size, by),
+    }
+}
+
+/// `bounds` with only its size zoomed: its origin is on the screen.
+fn zoom_window_bounds(bounds: WindowBounds, by: f32) -> WindowBounds {
+    let size = |bounds: Bounds<Pixels>| Bounds {
+        origin: bounds.origin,
+        size: zoom_size(bounds.size, by),
+    };
+    match bounds {
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(size(bounds)),
+        WindowBounds::Maximized(bounds) => WindowBounds::Maximized(size(bounds)),
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(size(bounds)),
+    }
+}
+
 fn default_bounds(
     active_window_bounds: Option<WindowBounds>,
     display: Option<&dyn PlatformDisplay>,
@@ -1696,8 +1747,13 @@ impl Window {
         let active_window_bounds = active_window_placement
             .filter(|(active_display_id, _)| *active_display_id == display_id)
             .map(|(_, bounds)| bounds);
+        // Bounds the app asks for are in its own units; the default bounds
+        // and those of the active window are the screen's.
+        let zoom = app_zoom();
         let window_bounds = window_bounds
+            .map(|bounds| zoom_window_bounds(bounds, zoom))
             .unwrap_or_else(|| default_bounds(active_window_bounds, display.as_deref()));
+        let window_min_size = window_min_size.map(|size| zoom_size(size, zoom));
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -1729,11 +1785,11 @@ impl Window {
 
         let display_id = platform_window.display().map(|display| display.id());
         let sprite_atlas = platform_window.sprite_atlas();
-        let mouse_position = platform_window.mouse_position();
+        let mouse_position = zoom_point(platform_window.mouse_position(), zoom.recip());
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
-        let content_size = platform_window.content_size();
-        let scale_factor = platform_window.scale_factor();
+        let content_size = zoom_size(platform_window.content_size(), zoom.recip());
+        let scale_factor = platform_window.scale_factor() * zoom;
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new(handle.window_id());
@@ -2444,6 +2500,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -2821,7 +2878,7 @@ impl Window {
     /// surface be moved out of others' exclusive zones, and -1 ignores reserved
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
     pub fn set_exclusive_zone(&self, zone: Pixels) {
-        self.platform_window.set_exclusive_zone(zone);
+        self.platform_window.set_exclusive_zone(zone * self.zoom);
     }
 
     /// Set which anchored edge a layer-shell surface's exclusive zone applies to.
@@ -2847,13 +2904,23 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        if self.zoom != 1.0 {
+            let region = region.map(|region| {
+                region
+                    .iter()
+                    .map(|bounds| zoom_bounds(*bounds, self.zoom))
+                    .collect::<Vec<_>>()
+            });
+            self.platform_window.set_input_region(region.as_deref());
+            return;
+        }
         self.platform_window.set_input_region(region);
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
     /// after it has been closed
     pub fn window_bounds(&self) -> WindowBounds {
-        self.platform_window.window_bounds()
+        zoom_window_bounds(self.platform_window.window_bounds(), self.zoom.recip())
     }
 
     pub(crate) fn last_window_bounds(&self) -> WindowBounds {
@@ -2866,7 +2933,10 @@ impl Window {
 
     /// Return the `WindowBounds` excluding insets (Wayland and X11)
     pub fn inner_window_bounds(&self) -> WindowBounds {
-        self.platform_window.inner_window_bounds()
+        zoom_window_bounds(
+            self.platform_window.inner_window_bounds(),
+            self.zoom.recip(),
+        )
     }
 
     /// Encode the window's native restorable state into an opaque blob.
@@ -3130,11 +3200,11 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.scale_factor = self.platform_window.scale_factor() * self.zoom;
+        self.viewport_size = zoom_size(self.platform_window.content_size(), self.zoom.recip());
         self.last_window_bounds = self.platform_window.window_bounds();
         cx.sync_window_update_entry(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = zoom_point(self.platform_window.mouse_position(), self.zoom.recip());
 
         self.refresh();
 
@@ -3211,12 +3281,26 @@ impl Window {
 
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
     pub fn bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.bounds()
+        let bounds = self.platform_window.bounds();
+        Bounds {
+            origin: bounds.origin,
+            size: zoom_size(bounds.size, self.zoom.recip()),
+        }
     }
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let insets = self.platform_window.insets();
+        if self.zoom == 1.0 {
+            return insets;
+        }
+        let by = self.zoom.recip();
+        WindowInsets {
+            safe_area: insets.safe_area.map(|value| *value * by),
+            ime: insets.ime.map(|value| *value * by),
+            corner_radii: insets.corner_radii.map(|value| *value * by),
+            ..insets
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -3252,7 +3336,7 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window.resize(zoom_size(size, self.zoom));
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -3299,7 +3383,11 @@ impl Window {
     /// How much of the bottom of this window the on-screen keyboard covers,
     /// once [`Window::handle_keyboard_inset`] succeeded.
     pub fn keyboard_inset(&self) -> crate::KeyboardInset {
-        self.platform_window.keyboard_inset()
+        let inset = self.platform_window.keyboard_inset();
+        crate::KeyboardInset {
+            height: inset.height / self.zoom,
+            ..inset
+        }
     }
 
     fn keyboard_inset_changed(&mut self, cx: &mut App) {
@@ -3307,6 +3395,12 @@ impl Window {
         self.keyboard_inset_observers
             .clone()
             .retain(|callback| callback(self, cx));
+    }
+
+    /// How many screen units one of this window's own is: see
+    /// [`set_app_zoom`].
+    pub fn zoom(&self) -> f32 {
+        self.zoom
     }
 
     /// Returns the size of the drawable area within the window.
@@ -3320,7 +3414,10 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        zoom_bounds(
+            self.platform_window.visual_viewport_bounds(),
+            self.zoom.recip(),
+        )
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3328,7 +3425,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -3381,7 +3478,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(zoom_point(position, self.zoom))
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3395,12 +3493,13 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(inset * self.zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
-        self.platform_window.set_client_corner_radii(radii);
+        self.platform_window
+            .set_client_corner_radii(radii.map(|radius| *radius * self.zoom));
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -3437,7 +3536,8 @@ impl Window {
     /// Sets the position of the macOS traffic light buttons.
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
-        self.platform_window.set_traffic_light_position(position);
+        self.platform_window
+            .set_traffic_light_position(zoom_point(position, self.zoom));
     }
 
     /// Shows or hides the native macOS titlebar, including the traffic light buttons.
@@ -6118,6 +6218,11 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        let event = if self.zoom == 1.0 {
+            event
+        } else {
+            event.zoomed(self.zoom.recip())
+        };
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -7222,7 +7327,9 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
-                    window.platform_window.update_ime_position(bounds);
+                    window
+                        .platform_window
+                        .update_ime_position(zoom_bounds(bounds, window.zoom));
                 }
                 window.platform_window.set_input_handler(input_handler);
             }

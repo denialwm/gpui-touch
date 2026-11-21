@@ -2091,6 +2091,15 @@ impl From<TileId> for etagere::AllocId {
     }
 }
 
+/// `bounds` of a window's own units in the screen's, the window's zoom
+/// being `zoom`.
+fn zoomed_bounds(bounds: Bounds<Pixels>, zoom: f32) -> Bounds<Pixels> {
+    Bounds {
+        origin: bounds.origin.map(|value| value * zoom),
+        size: bounds.size.map(|value| value * zoom),
+    }
+}
+
 #[expect(missing_docs)]
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
@@ -2207,7 +2216,12 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                let zoom = window.zoom();
+                self.handler
+                    .bounds_for_range(range_utf16, window, cx)
+                    .map(|bounds| zoomed_bounds(bounds, zoom))
+            })
             .ok()
             .flatten()
     }
@@ -2215,8 +2229,12 @@ impl PlatformInputHandler {
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
+                let zoom = window.zoom();
                 self.handler
                     .selection_bounds_for_range(range_utf16, window, cx)
+                    .into_iter()
+                    .map(|bounds| zoomed_bounds(bounds, zoom))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -2284,7 +2302,10 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = point.map(|value| value / window.zoom());
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
