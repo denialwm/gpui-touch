@@ -562,14 +562,24 @@ fn is_opaque_rectangle(quad: Quad) -> bool {
         && !has_border(quad.border_widths);
 }
 
+// What the fragment shader needs travels in flat varyings: reading the
+// instance from its storage buffer for every pixel costs milliseconds a frame
+// on tiled mobile GPUs (Adreno).
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
-    @location(1) @interpolate(flat) quad_id: u32,
+    // Whether the quad is a simple fill, its border style and its gradient's
+    // color space.
+    @location(1) @interpolate(flat) kind: vec3<u32>,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(2) @interpolate(flat) background_color0: vec4<f32>,
     @location(3) @interpolate(flat) background_color1: vec4<f32>,
     @location(4) @interpolate(flat) background_tag: u32,
+    @location(5) @interpolate(flat) bounds: vec4<f32>,
+    @location(6) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(7) @interpolate(flat) border_widths: vec4<f32>,
+    // Gradient angle or pattern height, and the two stops' percentages.
+    @location(8) @interpolate(flat) gradient: vec3<f32>,
 }
 
 @vertex
@@ -589,21 +599,39 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 
     out.border_color = hsla_to_rgba(quad.border_color);
     let simple = !is_shaped(quad) && quad.background.tag == 0u;
-    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+    out.kind = vec3<u32>(select(0u, 1u, simple), quad.border_style,
+        quad.background.color_space);
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
     out.background_tag = background.tag;
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(quad.corner_radii.top_left, quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
+    out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
+        quad.border_widths.bottom, quad.border_widths.left);
+    out.gradient = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
+        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
     return out;
 }
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+    if (input.kind.x != 0u) {
         return blend_color(input.background_color0, 1.0);
     }
 
-    let quad = load_quad(input.quad_id);
+    var quad: Quad;
+    quad.border_style = input.kind.y;
+    quad.background.color_space = input.kind.z;
+    quad.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    quad.corner_radii = Corners(input.corner_radii.x, input.corner_radii.y,
+        input.corner_radii.z, input.corner_radii.w);
+    quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
+        input.border_widths.z, input.border_widths.w);
+    quad.background.gradient_angle_or_pattern_height = input.gradient.x;
+    quad.background.colors[0].percentage = input.gradient.y;
+    quad.background.colors[1].percentage = input.gradient.z;
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
@@ -1015,14 +1043,19 @@ struct Shadow {
     pad: u32, // align to 8 bytes
 }
 
+// What the fragment shader needs travels in flat varyings, as for quads.
 struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) shadow_id: u32,
+    @location(1) @interpolate(flat) blur_radius_and_inset: vec2<f32>,
     @location(2) @interpolate(flat) blur_shape: vec4<f32>,
     @location(3) @interpolate(flat) blur_r1: vec4<f32>,
     @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
     @location(5) @interpolate(flat) blur_scale: vec4<f32>,
+    @location(6) @interpolate(flat) bounds: vec4<f32>,
+    @location(7) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
+    @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1098,7 +1131,14 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
-    out.shadow_id = instance_id;
+    out.blur_radius_and_inset = vec2<f32>(shadow.blur_radius, f32(shadow.inset));
+    out.bounds = vec4<f32>(shadow.bounds.origin, shadow.bounds.size);
+    out.corner_radii = vec4<f32>(shadow.corner_radii.top_left, shadow.corner_radii.top_right,
+        shadow.corner_radii.bottom_right, shadow.corner_radii.bottom_left);
+    out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
+    out.shape_corner_radii = vec4<f32>(shadow.shape_corner_radii.top_left,
+        shadow.shape_corner_radii.top_right, shadow.shape_corner_radii.bottom_right,
+        shadow.shape_corner_radii.bottom_left);
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
                                             shadow.blur_radius);
     out.blur_shape = blur.shape;
@@ -1110,7 +1150,15 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    let shadow = load_shadow(input.shadow_id);
+    var shadow: Shadow;
+    shadow.blur_radius = input.blur_radius_and_inset.x;
+    shadow.inset = u32(input.blur_radius_and_inset.y);
+    shadow.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    shadow.corner_radii = Corners(input.corner_radii.x, input.corner_radii.y,
+        input.corner_radii.z, input.corner_radii.w);
+    shadow.shape_bounds = Bounds(input.shape_bounds.xy, input.shape_bounds.zw);
+    shadow.shape_corner_radii = Corners(input.shape_corner_radii.x, input.shape_corner_radii.y,
+        input.shape_corner_radii.z, input.shape_corner_radii.w);
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
