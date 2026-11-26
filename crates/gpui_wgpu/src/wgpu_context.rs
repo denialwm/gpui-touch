@@ -455,18 +455,12 @@ impl WgpuContext {
         }
 
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
-        #[cfg(target_family = "wasm")]
-        let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+        let base_limits = if Self::requires_texture_instance_data(adapter) {
             wgpu::Limits::downlevel_webgl2_defaults()
-                .using_resolution(adapter.limits())
-                .using_alignment(adapter.limits())
         } else {
             wgpu::Limits::downlevel_defaults()
-                .using_resolution(adapter.limits())
-                .using_alignment(adapter.limits())
         };
-        #[cfg(not(target_family = "wasm"))]
-        let required_limits = wgpu::Limits::downlevel_defaults()
+        let required_limits = base_limits
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
 
@@ -744,20 +738,18 @@ impl WgpuContext {
         self.backend
     }
 
-    /// Texture-backed records also cover native GLES adapters without vertex
-    /// storage buffers, such as Adreno 5xx. GLES 3.1 alone does not imply that
-    /// storage buffers are available in the vertex stage.
-    pub fn uses_webgl_instance_data(&self) -> bool {
-        let is_gl = matches!(
-            self.backend,
-            WgpuBackend::Gl | WgpuBackend::Native(wgpu::Backend::Gl)
-        );
-        let vertex_storage = self
-            .adapter
+    pub fn uses_texture_instance_data(&self) -> bool {
+        Self::requires_texture_instance_data(&self.adapter)
+    }
+
+    fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
+        if adapter.get_info().backend != wgpu::Backend::Gl {
+            return false;
+        }
+        !adapter
             .get_downlevel_capabilities()
             .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE);
-        is_gl && (cfg!(target_family = "wasm") || !vertex_storage)
+            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE)
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
