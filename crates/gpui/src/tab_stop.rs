@@ -164,6 +164,18 @@ impl TabStopMap {
         self.insertion_history.len()
     }
 
+    /// How many focus handles were inserted so far, for `tab_stop_since`.
+    pub(crate) fn inserted(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether a tab stop was inserted after the first `inserted` handles.
+    pub(crate) fn tab_stop_since(&self, inserted: usize) -> bool {
+        self.nodes
+            .get(inserted..)
+            .is_some_and(|nodes| nodes.iter().any(|node| node.tab_stop))
+    }
+
     pub(crate) fn tab_stop_count(&self) -> usize {
         self.by_id
             .values()

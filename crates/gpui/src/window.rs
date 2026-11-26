@@ -1255,6 +1255,7 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    pub(crate) cull: crate::cull::Cull,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -2482,6 +2483,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            cull: crate::cull::Cull::default(),
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -5889,6 +5891,19 @@ impl Window {
         let snapped_offset = self.pixel_snap_point(self.element_offset());
         bounds.origin += snapped_offset;
         bounds
+    }
+
+    /// The margins of a laid-out node in the flow, in logical pixels; None
+    /// for one positioned absolutely or not displayed.
+    pub(crate) fn flow_margin(&self, layout_id: LayoutId) -> Option<Edges<Pixels>> {
+        let scale_factor = self.scale_factor();
+        let margin = self.layout_engine.as_ref().unwrap().flow_margin(layout_id)?;
+        Some(Edges {
+            top: px(margin.top / scale_factor),
+            right: px(margin.right / scale_factor),
+            bottom: px(margin.bottom / scale_factor),
+            left: px(margin.left / scale_factor),
+        })
     }
 
     /// This method should be called during `prepaint`. You can use

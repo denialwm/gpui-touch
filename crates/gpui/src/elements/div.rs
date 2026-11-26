@@ -1854,6 +1854,7 @@ pub fn div() -> Div {
         prepaint_listener: None,
         image_cache: None,
         prepaint_order_fn: None,
+        cull_offscreen: false,
     }
 }
 
@@ -1910,9 +1911,19 @@ pub struct Div {
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
+    cull_offscreen: bool,
 }
 
 impl Div {
+    /// Lay out only what is in this scroll view and a margin around it: an
+    /// element inside it that was wholly outside in the last frame is laid
+    /// out as an empty box of its last size, and not painted. Needs an id;
+    /// see `crate::cull`.
+    pub fn cull_offscreen(mut self) -> Self {
+        self.cull_offscreen = true;
+        self
+    }
+
     /// Add a listener to be called when the children of this `Div` are prepainted.
     /// This allows you to store the [`Bounds`] of the children for later use.
     pub fn on_children_prepainted(
@@ -1954,6 +1965,18 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    cull: Option<DivCull>,
+}
+
+/// A [`Div`]'s part in a scroll view that culls: the key its children's
+/// keys are made from, which of them are left out, and the view's state
+/// when the div is the view.
+pub struct DivCull {
+    key: u64,
+    left_out: SmallVec<[bool; 2]>,
+    view: Option<Rc<RefCell<crate::cull::CullState>>>,
+    /// The memory of the view this div is in, or is.
+    scope: Option<Rc<RefCell<crate::cull::CullState>>>,
 }
 
 /// Interactivity state displayed an manipulated in the inspector.
@@ -2040,6 +2063,26 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
+        // This div's key, as its parent set it; a view starts its own.
+        let own_key = window.cull.key;
+        let view = match global_id {
+            Some(global_id) if self.cull_offscreen => Some(window.with_element_state(
+                global_id,
+                |state: Option<Rc<RefCell<crate::cull::CullState>>>, _| {
+                    let state = state.unwrap_or_default();
+                    (state.clone(), state)
+                },
+            )),
+            _ => None,
+        };
+        let mut cull = None;
+        // Where the view is scrolled to now, when its handle says.
+        let offset = self
+            .interactivity
+            .tracked_scroll_handle
+            .as_ref()
+            .map(|handle| handle.offset());
+
         let layout_id = window.with_image_cache(image_cache, |window| {
             self.interactivity.request_layout(
                 global_id,
@@ -2048,18 +2091,69 @@ impl Element for Div {
                 cx,
                 |style, window, cx| {
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        child_layout_ids = self
-                            .children
-                            .iter_mut()
-                            .map(|child| child.request_layout(window, cx))
-                            .collect::<SmallVec<_>>();
+                        if let Some(view) = view.clone() {
+                            window.cull.enter_layout(view, offset);
+                        }
+                        if window.cull.active() {
+                            let key = if view.is_some() {
+                                crate::cull::ROOT_KEY
+                            } else {
+                                own_key
+                            };
+                            // A div that orders its prepaint lays out everything.
+                            let may_leave_out = self.prepaint_order_fn.is_none();
+                            let mut left_out = SmallVec::with_capacity(self.children.len());
+                            child_layout_ids = self
+                                .children
+                                .iter_mut()
+                                .enumerate()
+                                .map(|(index, child)| {
+                                    let child_key = crate::cull::child_key(key, index);
+                                    let gone = may_leave_out
+                                        .then(|| window.cull.left_out(child_key))
+                                        .flatten();
+                                    left_out.push(gone.is_some());
+                                    match gone {
+                                        Some((bounds, margin)) => {
+                                            window.request_layout(empty_box(bounds, margin), [], cx)
+                                        }
+                                        None => {
+                                            window.cull.key = child_key;
+                                            child.request_layout(window, cx)
+                                        }
+                                    }
+                                })
+                                .collect::<SmallVec<_>>();
+                            window.cull.key = own_key;
+                            cull = Some(DivCull {
+                                key,
+                                left_out,
+                                view: view.clone(),
+                                scope: window.cull.current(),
+                            });
+                        } else {
+                            child_layout_ids = self
+                                .children
+                                .iter_mut()
+                                .map(|child| child.request_layout(window, cx))
+                                .collect::<SmallVec<_>>();
+                        }
+                        if view.is_some() {
+                            window.cull.leave();
+                        }
                         window.request_layout(style, child_layout_ids.iter().copied(), cx)
                     })
                 },
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                cull,
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -2133,7 +2227,18 @@ impl Element for Div {
 
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
+                        if let Some(cull) = request_layout.cull.as_mut() {
+                            prepaint_culled(
+                                &mut self.children,
+                                &request_layout.child_layout_ids,
+                                cull,
+                                self.prepaint_order_fn.as_deref(),
+                                bounds,
+                                scroll_offset,
+                                window,
+                                cx,
+                            );
+                        } else if let Some(order_fn) = &self.prepaint_order_fn {
                             let order = order_fn(window, cx);
                             for idx in order {
                                 if let Some(child) = self.children.get_mut(idx) {
@@ -2163,11 +2268,12 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let cull = request_layout.cull.as_ref();
         let image_cache = self
             .image_cache
             .as_mut()
@@ -2187,12 +2293,119 @@ impl Element for Div {
                         return;
                     }
 
-                    for child in &mut self.children {
+                    for (index, child) in self.children.iter_mut().enumerate() {
+                        let Some(cull) = cull else {
+                            child.paint(window, cx);
+                            continue;
+                        };
+                        if cull.left_out[index] {
+                            continue;
+                        }
+                        let inserted = window.next_frame.tab_stops.inserted();
                         child.paint(window, cx);
+                        if window.next_frame.tab_stops.tab_stop_since(inserted)
+                            && let Some(scope) = cull.scope.as_ref()
+                        {
+                            scope
+                                .borrow_mut()
+                                .keep(crate::cull::child_key(cull.key, index));
+                        }
                     }
                 },
             )
         });
+    }
+}
+
+/// The empty box a left-out child is laid out as: its last size and margins.
+fn empty_box(bounds: Bounds<Pixels>, margin: crate::Edges<Pixels>) -> Style {
+    let mut style = Style::default();
+    style.size = size(bounds.size.width.into(), bounds.size.height.into());
+    style.margin = crate::Edges {
+        top: margin.top.into(),
+        right: margin.right.into(),
+        bottom: margin.bottom.into(),
+        left: margin.left.into(),
+    };
+    style.flex_grow = 0.;
+    style.flex_shrink = 0.;
+    style
+}
+
+/// Prepaints a culling div's children: remembers where each one is, lays out
+/// one left out that landed in view after all in its box's place, and skips
+/// the others.
+fn prepaint_culled(
+    children: &mut SmallVec<[StackSafe<AnyElement>; 2]>,
+    child_layout_ids: &[LayoutId],
+    cull: &mut DivCull,
+    order_fn: Option<&dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>,
+    bounds: Bounds<Pixels>,
+    scroll_offset: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use crate::cull::{Slot, child_key};
+    if let Some(view) = cull.view.clone() {
+        window.cull.enter_prepaint(view, bounds, scroll_offset);
+    }
+    let own_key = window.cull.key;
+    let order: SmallVec<[usize; 8]> = match order_fn {
+        Some(order_fn) => order_fn(window, cx),
+        None => (0..children.len()).collect(),
+    };
+    for index in order {
+        let Some(child) = children.get_mut(index) else {
+            continue;
+        };
+        let key = child_key(cull.key, index);
+        let placed = window.layout_bounds(child_layout_ids[index]);
+        let margin = window.flow_margin(child_layout_ids[index]);
+        window.cull.key = key;
+        if cull.left_out[index] {
+            if window.cull.still_outside(placed) {
+                if let Some(margin) = margin {
+                    window.cull.record(
+                        key,
+                        Slot::Placed {
+                            bounds: placed,
+                            margin,
+                        },
+                    );
+                }
+                continue;
+            }
+            // Something moved it into view: lay it out where its box is.
+            let available = size(
+                crate::AvailableSpace::Definite(placed.size.width),
+                crate::AvailableSpace::MinContent,
+            );
+            let laid = child.layout_as_root(available, window, cx);
+            let focused = child.prepaint_at(placed.origin, window, cx).is_some();
+            cull.left_out[index] = false;
+            let slot = match margin {
+                Some(margin) if !focused => Slot::Placed {
+                    bounds: Bounds::new(placed.origin, laid),
+                    margin,
+                },
+                _ => Slot::Kept,
+            };
+            window.cull.record(key, slot);
+            continue;
+        }
+        let focused = child.prepaint(window, cx).is_some();
+        let slot = match margin {
+            Some(margin) if !focused => Slot::Placed {
+                bounds: placed,
+                margin,
+            },
+            _ => Slot::Kept,
+        };
+        window.cull.record(key, slot);
+    }
+    window.cull.key = own_key;
+    if cull.view.is_some() {
+        window.cull.leave();
     }
 }
 
@@ -5826,5 +6039,89 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct CulledRows {
+        scroll_handle: ScrollHandle,
+        painted: Rc<RefCell<Vec<usize>>>,
+        first_row_gone: Rc<Cell<bool>>,
+    }
+
+    impl Render for CulledRows {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let first_row_gone = self.first_row_gone.get();
+            div().size_full().child(
+                div()
+                    .cull_offscreen()
+                    .id("rows")
+                    .h(px(500.))
+                    .w(px(100.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .children((0..100).map(|index| {
+                        let painted = self.painted.clone();
+                        let height = if index == 0 && first_row_gone {
+                            px(0.)
+                        } else {
+                            px(50.)
+                        };
+                        div().flex_none().w_full().h(height).child(
+                            canvas(
+                                |_, _, _| {},
+                                move |_, _, _, _| painted.borrow_mut().push(index),
+                            )
+                            .size_full(),
+                        )
+                    })),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_paints_only_what_is_near_the_view(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let first_row_gone = Rc::new(Cell::new(false));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let painted = painted.clone();
+                let first_row_gone = first_row_gone.clone();
+                move |_, _| CulledRows {
+                    scroll_handle,
+                    painted,
+                    first_row_gone,
+                }
+            })
+            .into();
+        let mut draw = |cx: &mut TestAppContext| -> Vec<usize> {
+            painted.borrow_mut().clear();
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            painted.borrow().clone()
+        };
+
+        // Opening the window drew every row; after that only the rows in
+        // the view and its margin are drawn.
+        let shown = draw(cx);
+        assert_eq!(shown, (0..12).collect::<Vec<_>>());
+        // The rows left out keep their size.
+        assert_eq!(scroll_handle.max_offset().y, px(4500.));
+
+        // Scrolled, the rows now in view are drawn in the same frame.
+        scroll_handle.set_offset(point(px(0.), px(-2500.)));
+        let shown = draw(cx);
+        assert!(shown.contains(&50) && shown.contains(&59), "{shown:?}");
+        assert!(!shown.contains(&0), "{shown:?}");
+
+        // A row above that shrinks moves one that was out of view into it.
+        scroll_handle.set_offset(point(px(0.), px(0.)));
+        draw(cx);
+        draw(cx);
+        first_row_gone.set(true);
+        let shown = draw(cx);
+        assert!(shown.contains(&12), "{shown:?}");
     }
 }

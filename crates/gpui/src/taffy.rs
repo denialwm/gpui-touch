@@ -353,6 +353,18 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
+    /// The resolved margins of a node in the flow, in device pixels; None
+    /// for one positioned absolutely or not displayed.
+    pub fn flow_margin(&self, id: LayoutId) -> Option<TaffyRect<f32>> {
+        let style = self.taffy.style(id.into()).ok()?;
+        if style.position == taffy::style::Position::Absolute
+            || style.display == taffy::style::Display::None
+        {
+            return None;
+        }
+        Some(self.taffy.layout(id.into()).ok()?.margin)
+    }
+
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
             return layout;
