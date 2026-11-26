@@ -10412,8 +10412,7 @@ mod tests {
             let clicks = clicks.clone();
             move |_, _| FlingRow { clicks }
         });
-        window
-            .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         let has_momentum = |cx: &mut TestAppContext| {
             window
