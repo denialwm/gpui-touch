@@ -1238,6 +1238,10 @@ pub struct Window {
     is_minimizable: bool,
     last_window_bounds: WindowBounds,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    /// Glyphs painted before: their raster bounds and atlas tile, while the
+    /// atlas keeps the epoch it had when they were taken.
+    glyph_tiles: FxHashMap<RenderGlyphParams, (Bounds<DevicePixels>, Option<AtlasTile>)>,
+    glyph_tiles_epoch: Option<u64>,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2514,6 +2518,8 @@ impl Window {
             is_minimizable,
             last_window_bounds: window_bounds,
             sprite_atlas,
+            glyph_tiles: FxHashMap::default(),
+            glyph_tiles_epoch: None,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -4001,6 +4007,14 @@ impl Window {
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+
+        // Glyph tiles kept from earlier frames are good while the atlas has
+        // dropped nothing since, and while there are not too many of them.
+        let epoch = self.sprite_atlas.epoch();
+        if epoch != self.glyph_tiles_epoch || epoch.is_none() || self.glyph_tiles.len() > 16_384 {
+            self.glyph_tiles.clear();
+            self.glyph_tiles_epoch = epoch;
+        }
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -5519,15 +5533,31 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+        let cached = self.glyph_tiles.get(&params).copied();
+        let (raster_bounds, tile) = match cached {
+            Some(cached) => cached,
+            None => {
+                let raster_bounds = self.text_system().raster_bounds(&params)?;
+                // A glyph that draws nothing, such as a space, has no tile.
+                let tile = if raster_bounds.is_zero() {
+                    None
+                } else {
+                    let tile = self
+                        .sprite_atlas
+                        .get_or_insert_with(params.clone().into(), &mut || {
+                            let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                            Ok(Some((size, Cow::Owned(bytes))))
+                        })?
+                        .expect("Callback above only errors or returns Some");
+                    Some(tile)
+                };
+                if self.glyph_tiles_epoch.is_some() {
+                    self.glyph_tiles.insert(params, (raster_bounds, tile));
+                }
+                (raster_bounds, tile)
+            }
+        };
+        if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
@@ -6061,7 +6091,11 @@ impl Window {
     /// for one positioned absolutely or not displayed.
     pub(crate) fn flow_margin(&self, layout_id: LayoutId) -> Option<Edges<Pixels>> {
         let scale_factor = self.scale_factor();
-        let margin = self.layout_engine.as_ref().unwrap().flow_margin(layout_id)?;
+        let margin = self
+            .layout_engine
+            .as_ref()
+            .unwrap()
+            .flow_margin(layout_id)?;
         Some(Edges {
             top: px(margin.top / scale_factor),
             right: px(margin.right / scale_factor),

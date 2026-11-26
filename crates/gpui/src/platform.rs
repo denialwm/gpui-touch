@@ -1908,6 +1908,12 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    /// Counts the times the atlas dropped every tile, for those who keep
+    /// tiles it handed out. `None`: it gives no such count, keep nothing.
+    fn epoch(&self) -> Option<u64> {
+        None
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -1929,6 +1935,8 @@ pub trait AtlasBackend {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    /// How many times every tile was dropped.
+    epoch: u64,
     pub backend: Backend,
 }
 
@@ -1936,8 +1944,13 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            epoch: 0,
             backend,
         }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
@@ -1946,6 +1959,7 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.epoch += 1;
         reset_backend(&mut self.backend);
     }
 }
@@ -2036,6 +2050,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn epoch(&self) -> Option<u64> {
+        Some(self.0.lock().epoch())
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
