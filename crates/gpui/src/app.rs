@@ -4,7 +4,7 @@ use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::OsString,
     marker::PhantomData,
-    mem::{self, DropGuard},
+    mem::{self, ManuallyDrop},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -3790,8 +3790,11 @@ impl HttpClient for NullHttpClient {
 }
 
 /// A mutable reference to an entity owned by GPUI
-pub struct GpuiBorrow<'a, T> {
-    guard: DropGuard<(Lease<T>, &'a mut App), fn((Lease<T>, &'a mut App))>,
+pub struct GpuiBorrow<'a, T: 'static> {
+    // Ended in `drop`, the only place it is taken. A guard of our own, not
+    // `std::mem::DropGuard`, so GPUI builds with Denial's Rust.
+    lease: ManuallyDrop<Lease<T>>,
+    app: &'a mut App,
 }
 
 impl<'a, T: 'static> GpuiBorrow<'a, T> {
@@ -3799,24 +3802,31 @@ impl<'a, T: 'static> GpuiBorrow<'a, T> {
         app.start_update();
         let lease = app.entities.lease(&inner);
         Self {
-            guard: DropGuard::new((lease, app), |(lease, app)| {
-                app.notify(lease.id);
-                app.entities.end_lease(lease);
-                app.finish_update();
-            }),
+            lease: ManuallyDrop::new(lease),
+            app,
         }
+    }
+}
+
+impl<'a, T: 'static> Drop for GpuiBorrow<'a, T> {
+    fn drop(&mut self) {
+        // SAFETY: the lease is taken once, here, and never used after.
+        let lease = unsafe { ManuallyDrop::take(&mut self.lease) };
+        self.app.notify(lease.id);
+        self.app.entities.end_lease(lease);
+        self.app.finish_update();
     }
 }
 
 impl<'a, T: 'static> std::borrow::Borrow<T> for GpuiBorrow<'a, T> {
     fn borrow(&self) -> &T {
-        &self.guard.0
+        &self.lease
     }
 }
 
 impl<'a, T: 'static> std::borrow::BorrowMut<T> for GpuiBorrow<'a, T> {
     fn borrow_mut(&mut self) -> &mut T {
-        &mut self.guard.0
+        &mut self.lease
     }
 }
 
@@ -3824,13 +3834,13 @@ impl<'a, T: 'static> std::ops::Deref for GpuiBorrow<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard.0
+        &self.lease
     }
 }
 
 impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.guard.0
+        &mut self.lease
     }
 }
 
