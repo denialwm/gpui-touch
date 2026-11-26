@@ -111,8 +111,11 @@ impl Cull {
     ) {
         let (band, shift) = {
             let mut inner = state.borrow_mut();
-            let next = std::mem::take(&mut inner.next);
-            inner.last = next;
+            // Last frame's places become the ones to go by; the old map is
+            // cleared for this frame's, keeping its room.
+            let inner = &mut *inner;
+            std::mem::swap(&mut inner.last, &mut inner.next);
+            inner.next.clear();
             let shift = offset.map_or(px(0.), |offset| offset.y - inner.offset.y);
             (inner.view.map(band), shift)
         };
