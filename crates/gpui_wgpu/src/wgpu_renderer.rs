@@ -1,5 +1,6 @@
 mod backdrop_blur;
 
+use crate::shader_modules::{self, ShaderModules};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use backdrop_blur::BackdropBlurs;
@@ -744,24 +745,29 @@ impl WgpuRendererCore {
         }
         let dual_source_blending = dual_source_blending && device_has_feature;
 
-        let (shader_source, subpixel_shader_source) = if uses_texture_instance_data {
-            (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
-        } else {
-            (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
-        };
-        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_shaders"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        // SPIR-V is written only for the storage variants: the texture
+        // transport is for GL, which takes WGSL.
+        let (shader_source, subpixel_shader_source, spirv, subpixel_spirv) =
+            if uses_texture_instance_data {
+                (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS, &[][..], &[][..])
+            } else {
+                (
+                    STORAGE_BUFFER_SHADERS,
+                    SUBPIXEL_STORAGE_BUFFER_SHADERS,
+                    shader_modules::STORAGE,
+                    shader_modules::SUBPIXEL_STORAGE,
+                )
+            };
+        let shader_module = ShaderModules::new(device, "gpui_shaders", shader_source, spirv);
 
-        let subpixel_shader_module = if dual_source_blending {
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpui_subpixel_shaders"),
-                source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
-            }))
-        } else {
-            None
-        };
+        let subpixel_shader_module = dual_source_blending.then(|| {
+            ShaderModules::new(
+                device,
+                "gpui_subpixel_shaders",
+                subpixel_shader_source,
+                subpixel_spirv,
+            )
+        });
 
         let premultiplied_alpha = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let blend_mode = if premultiplied_alpha {
@@ -785,7 +791,7 @@ impl WgpuRendererCore {
                                topology: wgpu::PrimitiveTopology,
                                color_targets: &[Option<wgpu::ColorTargetState>],
                                depth_write_enabled: bool,
-                               module: &wgpu::ShaderModule| {
+                               modules: &ShaderModules| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
             bind_group_layouts.extend(texture_layout.map(Some));
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -798,13 +804,13 @@ impl WgpuRendererCore {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module,
+                    module: modules.get(vs_entry),
                     entry_point: Some(vs_entry),
                     buffers: &[],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module,
+                    module: modules.get(fs_entry),
                     entry_point: Some(fs_entry),
                     targets: color_targets,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1401,8 +1407,8 @@ impl WgpuRendererCore {
                 )
             })?;
         // Half-float targets are unavailable on the GL instance transport.
-        let readable =
-            readable.filter(|_| !scene.backdrop_blurs.is_empty() && !self.uses_texture_instance_data);
+        let readable = readable
+            .filter(|_| !scene.backdrop_blurs.is_empty() && !self.uses_texture_instance_data);
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],

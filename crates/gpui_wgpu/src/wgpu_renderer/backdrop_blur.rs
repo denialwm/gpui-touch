@@ -3,6 +3,7 @@
 //! back. The frame must be sampleable; the main pass breaks around each
 //! group of blurs, as it does around paths.
 
+use crate::shader_modules::{self, ShaderModules};
 use bytemuck::{Pod, Zeroable};
 use gpui::BackdropBlur;
 use std::num::NonZeroU64;
@@ -165,17 +166,21 @@ impl BackdropBlurs {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let passes = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("backdrop_blur_shaders"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../backdrop_blur.wgsl").into()),
-        });
-        let composite = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("backdrop_composite_shaders"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../backdrop_composite.wgsl").into()),
-        });
+        let passes = ShaderModules::new(
+            device,
+            "backdrop_blur_shaders",
+            include_str!("../backdrop_blur.wgsl"),
+            shader_modules::BACKDROP_BLUR,
+        );
+        let composite = ShaderModules::new(
+            device,
+            "backdrop_composite_shaders",
+            include_str!("../backdrop_composite.wgsl"),
+            shader_modules::BACKDROP_COMPOSITE,
+        );
 
         let pipeline = |name: &str,
-                        module: &wgpu::ShaderModule,
+                        modules: &ShaderModules,
                         vs_entry: &str,
                         fs_entry: &str,
                         format: wgpu::TextureFormat,
@@ -185,13 +190,13 @@ impl BackdropBlurs {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module,
+                    module: modules.get(vs_entry),
                     entry_point: Some(vs_entry),
                     buffers: &[],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module,
+                    module: modules.get(fs_entry),
                     entry_point: Some(fs_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
