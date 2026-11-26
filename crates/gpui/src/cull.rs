@@ -24,6 +24,10 @@ use std::{cell::RefCell, rc::Rc};
 /// what moves between frames other than the scroll.
 const MARGIN: f32 = 0.1;
 
+/// The same for a view that replays its scrolls, which shows that margin
+/// moved for as long as it covers the view.
+const REPLAY_MARGIN: f32 = 0.6;
+
 /// The key of the view's own children's paths.
 pub(crate) const ROOT_KEY: u64 = 0x6a09_e667_f3bc_c908;
 
@@ -56,9 +60,26 @@ pub(crate) struct CullState {
     view: Option<Bounds<Pixels>>,
     /// Its scroll offset then.
     offset: Point<Pixels>,
+    /// Whether it replays its scrolls.
+    replaying: bool,
 }
 
 impl CullState {
+    pub(crate) fn set_replaying(&mut self, replaying: bool) {
+        self.replaying = replaying;
+    }
+
+    /// Where, top and bottom, the view at `view` keeps its children.
+    pub(crate) fn band(&self, view: Bounds<Pixels>) -> (Pixels, Pixels) {
+        let margin = if self.replaying {
+            REPLAY_MARGIN
+        } else {
+            MARGIN
+        };
+        let margin = view.size.height * margin;
+        (view.top() - margin, view.bottom() + margin)
+    }
+
     /// Keeps the element keyed `key` laid out from the next frame on: it
     /// holds a tab stop, which Tab must find even out of view.
     pub(crate) fn keep(&mut self, key: u64) {
@@ -91,11 +112,6 @@ impl Default for Cull {
     }
 }
 
-fn band(view: Bounds<Pixels>) -> (Pixels, Pixels) {
-    let margin = view.size.height * MARGIN;
-    (view.top() - margin, view.bottom() + margin)
-}
-
 fn outside(bounds: Bounds<Pixels>, (top, bottom): (Pixels, Pixels)) -> bool {
     bounds.bottom() < top || bounds.top() > bottom
 }
@@ -117,7 +133,7 @@ impl Cull {
             std::mem::swap(&mut inner.last, &mut inner.next);
             inner.next.clear();
             let shift = offset.map_or(px(0.), |offset| offset.y - inner.offset.y);
-            (inner.view.map(band), shift)
+            (inner.view.map(|view| inner.band(view)), shift)
         };
         self.scopes.push(Scope { state, band, shift });
     }
@@ -130,14 +146,15 @@ impl Cull {
         view: Bounds<Pixels>,
         offset: Point<Pixels>,
     ) {
-        {
+        let band = {
             let mut inner = state.borrow_mut();
             inner.view = Some(view);
             inner.offset = offset;
-        }
+            inner.band(view)
+        };
         self.scopes.push(Scope {
             state,
-            band: Some(band(view)),
+            band: Some(band),
             shift: px(0.),
         });
     }

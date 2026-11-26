@@ -1924,6 +1924,22 @@ impl Div {
         self
     }
 
+    /// Lets a scroll that moves only this culling scroll view show the last
+    /// frame with the content moved, instead of the view rendering again,
+    /// for as long as what it painted around the view covers it; see
+    /// `crate::scroll_replay`. It paints more around the view for that.
+    ///
+    /// `moved` is told each offset a scroll moves the view to, and says
+    /// whether the view has to render after all: it does when anything it
+    /// renders, besides the content's place, follows the offset.
+    pub fn replay_scroll(
+        mut self,
+        moved: impl Fn(Point<Pixels>, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.interactivity.scroll_replay = Some(Rc::new(moved));
+        self
+    }
+
     /// Add a listener to be called when the children of this `Div` are prepainted.
     /// This allows you to store the [`Bounds`] of the children for later use.
     pub fn on_children_prepainted(
@@ -2075,6 +2091,10 @@ impl Element for Div {
             )),
             _ => None,
         };
+        if let Some(view) = view.as_ref() {
+            view.borrow_mut()
+                .set_replaying(self.interactivity.scroll_replay.is_some());
+        }
         let mut cull = None;
         // Where the view is scrolled to now, when its handle says.
         let offset = self
@@ -2208,6 +2228,21 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
+        // A replaying scroll view's band, and its offset.
+        let replay = match (
+            request_layout
+                .cull
+                .as_ref()
+                .and_then(|cull| cull.view.as_ref()),
+            &self.interactivity.scroll_replay,
+            &self.interactivity.scroll_offset,
+        ) {
+            (Some(view), Some(_), Some(offset)) => {
+                Some((view.borrow().band(bounds), offset.clone()))
+            }
+            _ => None,
+        };
+
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -2224,16 +2259,30 @@ impl Element for Div {
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(cull) = request_layout.cull.as_mut() {
-                            prepaint_culled(
-                                &mut self.children,
-                                &request_layout.child_layout_ids,
-                                cull,
-                                self.prepaint_order_fn.as_deref(),
-                                bounds,
-                                scroll_offset,
-                                window,
-                                cx,
-                            );
+                            let children = &mut self.children;
+                            let order_fn = self.prepaint_order_fn.as_deref();
+                            let layout_ids = &request_layout.child_layout_ids;
+                            let mut prepaint = |window: &mut Window| {
+                                prepaint_culled(
+                                    children,
+                                    layout_ids,
+                                    cull,
+                                    order_fn,
+                                    bounds,
+                                    scroll_offset,
+                                    window,
+                                    cx,
+                                )
+                            };
+                            match replay {
+                                Some((band, offset)) => window.prepaint_scroll_region(
+                                    &offset,
+                                    scroll_offset,
+                                    band,
+                                    prepaint,
+                                ),
+                                None => prepaint(window),
+                            }
                         } else if let Some(order_fn) = &self.prepaint_order_fn {
                             let order = order_fn(window, cx);
                             for idx in order {
@@ -2274,6 +2323,12 @@ impl Element for Div {
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
+        let replay = self
+            .interactivity
+            .scroll_replay
+            .as_ref()
+            .and(self.interactivity.scroll_offset.clone())
+            .filter(|_| cull.is_some_and(|cull| cull.view.is_some()));
 
         window.with_image_cache(image_cache, |window| {
             self.interactivity.paint(
@@ -2289,23 +2344,30 @@ impl Element for Div {
                         return;
                     }
 
-                    for (index, child) in self.children.iter_mut().enumerate() {
-                        let Some(cull) = cull else {
+                    let children = &mut self.children;
+                    let mut paint = |window: &mut Window| {
+                        for (index, child) in children.iter_mut().enumerate() {
+                            let Some(cull) = cull else {
+                                child.paint(window, cx);
+                                continue;
+                            };
+                            if cull.left_out[index] {
+                                continue;
+                            }
+                            let inserted = window.next_frame.tab_stops.inserted();
                             child.paint(window, cx);
-                            continue;
-                        };
-                        if cull.left_out[index] {
-                            continue;
+                            if window.next_frame.tab_stops.tab_stop_since(inserted)
+                                && let Some(scope) = cull.scope.as_ref()
+                            {
+                                scope
+                                    .borrow_mut()
+                                    .keep(crate::cull::child_key(cull.key, index));
+                            }
                         }
-                        let inserted = window.next_frame.tab_stops.inserted();
-                        child.paint(window, cx);
-                        if window.next_frame.tab_stops.tab_stop_since(inserted)
-                            && let Some(scope) = cull.scope.as_ref()
-                        {
-                            scope
-                                .borrow_mut()
-                                .keep(crate::cull::child_key(cull.key, index));
-                        }
+                    };
+                    match replay.as_ref() {
+                        Some(offset) => window.paint_scroll_region(offset, paint),
+                        None => paint(window),
                     }
                 },
             )
@@ -2452,6 +2514,8 @@ pub struct Interactivity {
     /// The largest scroll offset the content allows, as of the last prepaint.
     pub(crate) scroll_max: Point<Pixels>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    /// Told each offset a scroll moves to; see [`Div::replay_scroll`].
+    pub(crate) scroll_replay: Option<Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App) -> bool>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
@@ -3662,6 +3726,8 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let replay = self.scroll_replay.clone();
+            let offset_cell = scroll_offset.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3710,9 +3776,17 @@ impl Interactivity {
                     scroll_offset.y = (scroll_offset.y + delta_y).clamp(-scroll_max.y, px(0.));
                     scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.x, px(0.));
                     let moved = *scroll_offset != old_scroll_offset;
+                    let offset = *scroll_offset;
+                    drop(scroll_offset);
                     window.report_scroll_movement(moved);
                     if moved {
-                        cx.notify(current_view);
+                        let render = replay.as_ref().is_none_or(|replay| {
+                            replay(offset, window, cx)
+                                || !window.request_scroll_replay(&offset_cell)
+                        });
+                        if render {
+                            cx.notify(current_view);
+                        }
                     }
                 }
             });
@@ -6169,5 +6243,233 @@ mod tests {
         first_row_gone.set(true);
         let shown = draw(cx);
         assert!(shown.contains(&12), "{shown:?}");
+    }
+
+    struct ReplayedRows {
+        scroll_handle: ScrollHandle,
+        renders: Rc<Cell<usize>>,
+        clicked: Rc<RefCell<Vec<usize>>>,
+        render_on_scroll: Rc<Cell<bool>>,
+    }
+
+    impl Render for ReplayedRows {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let render_on_scroll = self.render_on_scroll.clone();
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .cull_offscreen()
+                        .replay_scroll(move |_, _, _| render_on_scroll.get())
+                        .id("rows")
+                        .mt(px(40.))
+                        .h(px(500.))
+                        .w(px(100.))
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .children((0..100usize).map(|index| {
+                            let clicked = self.clicked.clone();
+                            div()
+                                .id(index)
+                                .flex_none()
+                                .w_full()
+                                .h(px(50.))
+                                .p(px(5.))
+                                .bg(crate::red())
+                                .on_click(move |_, _, _| clicked.borrow_mut().push(index))
+                                .child(div().size_full().rounded(px(4.)).bg(crate::blue()))
+                        })),
+                )
+                // Painted after the rows, over them.
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(40.))
+                        .left(px(20.))
+                        .w(px(60.))
+                        .h(px(60.))
+                        .bg(crate::green()),
+                )
+        }
+    }
+
+    /// Whether the overlay, 60 px wide, is drawn over every quad it covers.
+    fn overlay_on_top(window: &Window) -> bool {
+        let quads = &window.rendered_frame.scene.quads;
+        let scale = window.scale_factor();
+        let overlay = quads
+            .iter()
+            .find(|quad| quad.bounds.size.width.0 == 60. * scale)
+            .unwrap();
+        quads.iter().all(|quad| {
+            let covered = quad
+                .bounds
+                .intersect(&quad.content_mask.bounds)
+                .intersect(&overlay.bounds);
+            quad.bounds == overlay.bounds
+                || covered.size.width.0 <= 0.
+                || covered.size.height.0 <= 0.
+                || quad.order < overlay.order
+        })
+    }
+
+    /// The quads that show, as numbers, and the bounds of the hitboxes hit at
+    /// a few places.
+    fn shown_frame(window: &Window) -> (Vec<[i64; 8]>, Vec<Vec<Bounds<Pixels>>>) {
+        let scene = &window.rendered_frame.scene;
+        // To a hundredth of a pixel: a quad clipped in pieces sums its
+        // pieces' sizes in a different order.
+        let mut quads: Vec<[i64; 8]> = scene
+            .quads
+            .iter()
+            .filter_map(|quad| {
+                let shown = quad.bounds.intersect(&quad.content_mask.bounds);
+                (shown.size.width.0 > 0. && shown.size.height.0 > 0.).then(|| {
+                    [
+                        quad.bounds.origin.x.0,
+                        quad.bounds.origin.y.0,
+                        quad.bounds.size.width.0,
+                        quad.bounds.size.height.0,
+                        shown.origin.x.0,
+                        shown.origin.y.0,
+                        shown.size.width.0,
+                        shown.size.height.0,
+                    ]
+                    .map(|value| (value * 100.).round() as i64)
+                })
+            })
+            .collect();
+        quads.sort();
+        let hits = [0., 30., 41., 120., 300., 539., 541.]
+            .into_iter()
+            .map(|y| {
+                let hit = window.rendered_frame.hit_test(point(px(50.), px(y)));
+                hit.ids
+                    .iter()
+                    .map(|id| {
+                        let hitbox = window
+                            .rendered_frame
+                            .hitboxes
+                            .iter()
+                            .find(|hitbox| hitbox.id == *id)
+                            .unwrap();
+                        hitbox.bounds.intersect(&hitbox.content_mask.bounds)
+                    })
+                    .collect()
+            })
+            .collect();
+        (quads, hits)
+    }
+
+    #[gpui::test]
+    fn test_replayed_scroll_shows_what_a_redraw_would(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let renders = Rc::new(Cell::new(0));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let render_on_scroll = Rc::new(Cell::new(false));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let renders = renders.clone();
+                let clicked = clicked.clone();
+                let render_on_scroll = render_on_scroll.clone();
+                move |_, _| ReplayedRows {
+                    scroll_handle,
+                    renders,
+                    clicked,
+                    render_on_scroll,
+                }
+            })
+            .into();
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let scroll = |cx: &mut TestAppContext, by: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(50.), px(300.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(by))),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let redrawn = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                assert!(overlay_on_top(window));
+                let replayed = shown_frame(window);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                (replayed, shown_frame(window))
+            })
+            .unwrap()
+        };
+        draw(cx);
+        draw(cx);
+
+        // Scrolled a little, then back part of the way: the frame is shown
+        // moved, without the view rendering, as a redraw shows it.
+        let before = renders.get();
+        scroll(cx, -120.);
+        scroll(cx, 35.);
+        assert_eq!(renders.get(), before);
+        assert_eq!(scroll_handle.offset().y, px(-85.));
+        let (replayed, drawn) = redrawn(cx);
+        assert_eq!(replayed, drawn);
+        cx.update_window(window, |_, window, _| assert!(overlay_on_top(window)))
+            .unwrap();
+        assert!(!drawn.0.is_empty() && drawn.1.iter().any(|hits| hits.len() > 1));
+
+        // Moved past what was painted around the view, it renders.
+        let before = renders.get();
+        scroll(cx, -600.);
+        assert_eq!(renders.get(), before + 1);
+
+        // A view that follows the offset renders.
+        render_on_scroll.set(true);
+        scroll(cx, -10.);
+        assert_eq!(renders.get(), before + 2);
+        render_on_scroll.set(false);
+
+        // A click on a frame shown moved goes where the rows are now.
+        scroll(cx, -40.);
+        assert_eq!(renders.get(), before + 2);
+        let offset = -scroll_handle.offset().y.0;
+        cx.update_window(window, |_, window, cx| {
+            let position = point(px(50.), px(140.));
+            window.dispatch_event(
+                crate::MouseDownEvent {
+                    button: crate::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                crate::MouseUpEvent {
+                    button: crate::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(renders.get() > before + 2);
+        let row = ((140. - 40. + offset) / 50.) as usize;
+        assert_eq!(*clicked.borrow(), vec![row]);
     }
 }

@@ -53,6 +53,13 @@ struct Layer {
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
+    /// The drawing order among what the region being painted holds.
+    region_bounds: BoundsTree<ScaledPixels>,
+    /// The highest drawing order given so far.
+    max_order: DrawOrder,
+    /// What is added to the drawing order of what is painted after a
+    /// region, to draw it over all of the region.
+    order_shift: DrawOrder,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
@@ -66,6 +73,48 @@ pub struct Scene {
     pub backdrop_blurs: Vec<BackdropBlur>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// What scroll views painted, unclipped by the view, as
+    /// [`SceneRegion::store`] ranges say.
+    region_operations: Vec<PaintOperation>,
+    /// The scroll view being painted, while one is.
+    active_region: Option<ActiveRegion>,
+}
+
+/// What a scroll view painted inside itself: kept so that a frame in which
+/// only the view's scroll offset changed can show it moved and clipped
+/// again, without its view rendering (see `crate::scroll_replay`).
+///
+/// A region is drawn over everything painted before it, and everything
+/// painted after it over the region, whatever overlaps: its drawing orders
+/// are its own, so they hold wherever it moves, and the scene is shown moved
+/// without them being worked out again. What it painted wholly outside the
+/// clip it was painted with is left out.
+#[derive(Clone, Debug)]
+pub(crate) struct SceneRegion {
+    /// Its operations among the scene's, clipped to the view.
+    ops: Range<usize>,
+    /// The same, unclipped, in the scene's region operations.
+    store: Range<usize>,
+    /// Whether all of it can be moved: no paths, native views, transformed
+    /// or animated sprites, and nothing replayed from an earlier frame,
+    /// which comes clipped.
+    pub(crate) movable: bool,
+}
+
+struct ActiveRegion {
+    clip: ContentMask<ScaledPixels>,
+    ops_start: usize,
+    store_start: usize,
+    movable: bool,
+    /// The drawing order the region's own start above.
+    base: DrawOrder,
+}
+
+/// A region to show moved by `delta` and clipped to `clip`.
+pub(crate) struct RegionMove {
+    pub(crate) region: SceneRegion,
+    pub(crate) delta: Point<ScaledPixels>,
+    pub(crate) clip: ContentMask<ScaledPixels>,
 }
 
 #[expect(missing_docs)]
@@ -73,6 +122,9 @@ impl Scene {
     pub fn clear(&mut self) {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
+        self.region_bounds.clear();
+        self.max_order = 0;
+        self.order_shift = 0;
         self.layer_stack.clear();
         self.layers.clear();
         self.paths.clear();
@@ -86,6 +138,117 @@ impl Scene {
         self.backdrop_blurs.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.region_operations.clear();
+        self.active_region = None;
+    }
+
+    /// Starts keeping what is painted, until [`Self::end_region`], as a
+    /// region: clipped to `clip` in the scene, and unclipped beside it. None
+    /// starts inside a layer, which would order it with what is outside.
+    pub(crate) fn begin_region(&mut self, clip: ContentMask<ScaledPixels>) {
+        debug_assert!(self.active_region.is_none(), "nested scene regions");
+        if !self.layer_stack.is_empty() {
+            return;
+        }
+        self.region_bounds.clear();
+        self.active_region = Some(ActiveRegion {
+            clip,
+            ops_start: self.paint_operations.len(),
+            store_start: self.region_operations.len(),
+            movable: true,
+            base: self.max_order,
+        });
+    }
+
+    pub(crate) fn end_region(&mut self) -> Option<SceneRegion> {
+        let region = self.active_region.take()?;
+        self.order_shift = self.max_order;
+        Some(SceneRegion {
+            ops: region.ops_start..self.paint_operations.len(),
+            store: region.store_start..self.region_operations.len(),
+            movable: region.movable,
+        })
+    }
+
+    pub(crate) fn in_region(&self) -> bool {
+        self.active_region.is_some()
+    }
+
+    /// Whether [`Self::move_regions`] can show this scene: native views
+    /// take their places in the order in parts, which it doesn't keep.
+    pub(crate) fn can_move_regions(&self) -> bool {
+        self.native_views.is_empty() && self.active_region.is_none()
+    }
+
+    /// Shows the scene as painted, with each region in `moves`, in
+    /// painting order, moved and clipped as it says.
+    pub(crate) fn move_regions(&mut self, moves: &[RegionMove]) {
+        debug_assert!(self.can_move_regions() && self.layer_stack.is_empty());
+        self.paths.clear();
+        self.shadows.clear();
+        self.quads.clear();
+        self.underlines.clear();
+        self.monochrome_sprites.clear();
+        self.subpixel_sprites.clear();
+        self.polychrome_sprites.clear();
+        self.surfaces.clear();
+        self.backdrop_blurs.clear();
+        // An animation whose sprite is clipped away this time moves none.
+        for animation in &mut self.animations {
+            animation.sprite_index = usize::MAX;
+        }
+        let mut next = 0;
+        for moved in moves {
+            debug_assert!(moved.region.ops.start >= next);
+            self.push_operations(next..moved.region.ops.start);
+            next = moved.region.ops.end;
+            for index in moved.region.store.clone() {
+                let primitive = match &self.region_operations[index] {
+                    PaintOperation::Primitive(primitive)
+                        if primitive.shows_moved(moved.delta, &moved.clip) =>
+                    {
+                        let mut primitive = primitive.clone();
+                        primitive.translate(moved.delta);
+                        primitive.clip(&moved.clip);
+                        primitive
+                    }
+                    _ => continue,
+                };
+                let order = primitive.order();
+                self.push_primitive(primitive, order);
+            }
+        }
+        self.push_operations(next..self.paint_operations.len());
+        self.finish();
+    }
+
+    /// Shows the primitives painted in `range` where they were painted.
+    fn push_operations(&mut self, range: Range<usize>) {
+        for index in range {
+            let primitive = match &self.paint_operations[index] {
+                PaintOperation::Primitive(primitive) if !primitive.clipped_bounds().is_empty() => {
+                    primitive.clone()
+                }
+                _ => continue,
+            };
+            let order = primitive.order();
+            self.push_primitive(primitive, order);
+        }
+    }
+
+    /// The drawing order of a primitive or layer covering `bounds`.
+    fn order_for(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> DrawOrder {
+        let order = match self.active_region.as_ref().map(|region| region.base) {
+            Some(base) => base + self.region_bounds.insert(bounds, kind, max_shared_kind),
+            None => self.order_shift + self.primitive_bounds.insert(bounds, kind, max_shared_kind),
+        };
+        self.max_order = self.max_order.max(order);
+        order
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -97,6 +260,9 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        if let Some(region) = self.active_region.as_mut() {
+            region.movable = false;
+        }
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -143,6 +309,9 @@ impl Scene {
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
         });
+        if self.active_region.is_some() {
+            self.region_operations.push(PaintOperation::StartLayer);
+        }
         self.paint_operations.push(PaintOperation::StartLayer);
     }
 
@@ -152,6 +321,9 @@ impl Scene {
             while let Some(layer) = self.layers.pop_front() {
                 self.insert_layer(layer);
             }
+        }
+        if self.active_region.is_some() {
+            self.region_operations.push(PaintOperation::EndLayer);
         }
         self.paint_operations.push(PaintOperation::EndLayer);
     }
@@ -164,14 +336,29 @@ impl Scene {
             self.insert_layer_around_native_views(layer);
             return;
         }
-        let order =
-            self.primitive_bounds
-                .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
+        let order = self.order_for(layer.bounds, layer.max_kind, layer.max_shared_kind);
+        // A region keeps each of its primitives beside its operation.
+        let region = self
+            .active_region
+            .as_ref()
+            .map(|region| (region.ops_start, region.store_start));
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
+            let PaintOperation::Primitive(primitive) = &mut self.paint_operations[index] else {
+                continue;
+            };
+            primitive.set_order(order);
+            let primitive = primitive.clone();
+            if let Some((ops_start, store_start)) = region {
+                if let PaintOperation::Primitive(stored) =
+                    &mut self.region_operations[store_start + index - ops_start]
+                {
+                    stored.set_order(order);
+                }
+                if primitive.clipped_bounds().is_empty() {
+                    continue;
+                }
             }
+            self.push_primitive(primitive, order);
         }
     }
 
@@ -211,9 +398,7 @@ impl Scene {
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
-        let order = self
-            .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
+        let order = self.order_for(bounds, max_kind, max_shared_kind);
         for primitive in primitives {
             self.push_primitive(primitive, order);
         }
@@ -224,7 +409,11 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    ///
+    /// In a region, a primitive takes its place by where it is in what the
+    /// region is painted all within, and is kept as such; the scene shows it
+    /// clipped to the region's clip.
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -236,6 +425,16 @@ impl Scene {
             _ => clipped_bounds,
         };
         let kind = primitive.kind();
+        let in_region = if let Some(region) = self.active_region.as_mut() {
+            region.movable &= primitive.movable();
+            let clip = region.clip;
+            self.region_operations
+                .push(PaintOperation::Primitive(primitive.clone()));
+            primitive.clip(&clip);
+            true
+        } else {
+            false
+        };
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
@@ -249,10 +448,16 @@ impl Scene {
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(ordered_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(primitive.clone(), order);
+            let order = self.order_for(ordered_bounds, kind, kind.max_shared_kind());
+            primitive.set_order(order);
+            if in_region {
+                if let Some(PaintOperation::Primitive(stored)) = self.region_operations.last_mut() {
+                    stored.set_order(order);
+                }
+            }
+            if !in_region || !primitive.clipped_bounds().is_empty() {
+                self.push_primitive(primitive.clone(), order);
+            }
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -294,6 +499,9 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        if let Some(region) = self.active_region.as_mut() {
+            region.movable = false;
+        }
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -562,6 +770,102 @@ impl Primitive {
         self.transformation()
             .transform_bounds(*self.bounds())
             .intersect(&self.content_mask().bounds)
+    }
+
+    fn order(&self) -> DrawOrder {
+        match self {
+            Primitive::Shadow(shadow) => shadow.order,
+            Primitive::Quad(quad) => quad.order,
+            Primitive::Path(path) => path.order,
+            Primitive::Underline(underline) => underline.order,
+            Primitive::MonochromeSprite(sprite) => sprite.order,
+            Primitive::SubpixelSprite(sprite) => sprite.order,
+            Primitive::PolychromeSprite(sprite) => sprite.order,
+            Primitive::Surface(surface) => surface.order,
+            Primitive::BackdropBlur(blur) => blur.order,
+            Primitive::NativeView(view) => view.order,
+        }
+    }
+
+    fn set_order(&mut self, order: DrawOrder) {
+        match self {
+            Primitive::Shadow(shadow) => shadow.order = order,
+            Primitive::Quad(quad) => quad.order = order,
+            Primitive::Path(path) => path.order = order,
+            Primitive::Underline(underline) => underline.order = order,
+            Primitive::MonochromeSprite(sprite) => sprite.order = order,
+            Primitive::SubpixelSprite(sprite) => sprite.order = order,
+            Primitive::PolychromeSprite(sprite) => sprite.order = order,
+            Primitive::Surface(surface) => surface.order = order,
+            Primitive::BackdropBlur(blur) => blur.order = order,
+            Primitive::NativeView(view) => view.order = order,
+        }
+    }
+
+    /// Whether a [`Self::movable`] primitive shows moved by `delta` and
+    /// clipped to `clip` as well.
+    fn shows_moved(&self, delta: Point<ScaledPixels>, clip: &ContentMask<ScaledPixels>) -> bool {
+        let mut bounds = *self.bounds();
+        let mut mask = self.content_mask().bounds;
+        bounds.origin = bounds.origin + delta;
+        mask.origin = mask.origin + delta;
+        !bounds.intersect(&mask).intersect(&clip.bounds).is_empty()
+    }
+
+    /// Whether moving the primitive's bounds and mask moves all of it.
+    fn movable(&self) -> bool {
+        match self {
+            Primitive::Path(_) | Primitive::NativeView(_) => false,
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.transformation == TransformationMatrix::unit()
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.transformation == TransformationMatrix::unit()
+            }
+            _ => true,
+        }
+    }
+
+    /// Moves a primitive that is [`Self::movable`].
+    fn translate(&mut self, delta: Point<ScaledPixels>) {
+        let mut shape_bounds = None;
+        let (bounds, mask) = match self {
+            Primitive::Shadow(shadow) => {
+                shape_bounds = Some(&mut shadow.shape_bounds);
+                (&mut shadow.bounds, &mut shadow.content_mask)
+            }
+            Primitive::Quad(quad) => (&mut quad.bounds, &mut quad.content_mask),
+            Primitive::Path(path) => (&mut path.bounds, &mut path.paint.content_mask),
+            Primitive::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
+            Primitive::MonochromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Primitive::SubpixelSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Primitive::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Primitive::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
+            Primitive::BackdropBlur(blur) => (&mut blur.bounds, &mut blur.content_mask),
+            Primitive::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
+        };
+        bounds.origin = bounds.origin + delta;
+        mask.bounds.origin = mask.bounds.origin + delta;
+        if let Some(shape_bounds) = shape_bounds {
+            shape_bounds.origin = shape_bounds.origin + delta;
+        }
+    }
+
+    /// Clips the primitive to `clip` as well.
+    fn clip(&mut self, clip: &ContentMask<ScaledPixels>) {
+        let mask = match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.paint.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::BackdropBlur(blur) => &mut blur.content_mask,
+            Primitive::NativeView(view) => &mut view.content_mask,
+        };
+        mask.bounds = mask.bounds.intersect(&clip.bounds);
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {

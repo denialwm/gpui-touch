@@ -1058,6 +1058,9 @@ pub(crate) struct Frame {
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
+    /// What replaying scroll views painted; see `crate::scroll_replay`.
+    pub(crate) scroll_regions: Vec<crate::scroll_replay::ScrollRegion>,
+    pub(crate) region_hitboxes: Vec<crate::scroll_replay::RegionHitbox>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
@@ -1114,6 +1117,8 @@ impl Frame {
             scene: Scene::default(),
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
+            scroll_regions: Vec::new(),
+            region_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
@@ -1144,6 +1149,8 @@ impl Frame {
         self.cursor_styles.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
+        self.scroll_regions.clear();
+        self.region_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
         self.focus = None;
@@ -1315,6 +1322,14 @@ pub struct Window {
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
+    /// The scroll region whose content is being prepainted.
+    pub(crate) recording_region: Option<usize>,
+    /// Whether a scroll asked for the rendered frame to be shown moved.
+    pub(crate) scroll_replay_pending: bool,
+    /// Whether the rendered frame is shown moved since it was drawn.
+    pub(crate) scroll_replayed: bool,
+    pub(crate) scroll_replayed_at: Instant,
+    pub(crate) scroll_settle: Option<Task<()>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -2580,6 +2595,11 @@ impl Window {
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
+            recording_region: None,
+            scroll_replay_pending: false,
+            scroll_replayed: false,
+            scroll_replayed_at: Instant::now(),
+            scroll_settle: None,
             refreshing: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
@@ -2645,7 +2665,7 @@ impl ContentMask<Pixels> {
 }
 
 impl Window {
-    fn mark_view_dirty(&mut self, view_id: EntityId) {
+    pub(crate) fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
         for view_id in self
@@ -4011,6 +4031,8 @@ impl Window {
         // Glyph tiles kept from earlier frames are good while the atlas has
         // dropped nothing since, and while there are not too many of them.
         let epoch = self.sprite_atlas.epoch();
+        // The rendered frame's sprites are still in the atlas.
+        let atlas_kept = epoch.is_some() && epoch == self.glyph_tiles_epoch;
         if epoch != self.glyph_tiles_epoch || epoch.is_none() || self.glyph_tiles.len() > 16_384 {
             self.glyph_tiles.clear();
             self.glyph_tiles_epoch = epoch;
@@ -4020,6 +4042,27 @@ impl Window {
             self.refresh();
         }
         self.invalidate_entities();
+
+        // Only a scroll view moved: show the last frame moved.
+        if mem::take(&mut self.scroll_replay_pending)
+            && atlas_kept
+            && !self.refreshing
+            && self.dirty_views.is_empty()
+            && !cx.mode.skip_drawing()
+            && self.replay_scroll(cx)
+        {
+            self.invalidator.set_dirty(false);
+            self.needs_present.set(true);
+            #[cfg(feature = "profiler")]
+            {
+                let draw_duration = self
+                    .window_profiler
+                    .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
+                self.debug_frame_overlay.record_frame(draw_duration);
+            }
+            return arena_scope.exit(&cx.element_arena);
+        }
+        self.redraw_scroll_regions();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -4601,6 +4644,7 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        self.pin_scroll_region();
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4783,6 +4827,19 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Invoke the given function with the given content mask in place of the current one,
+    /// not intersected with it.
+    pub(crate) fn with_replaced_content_mask<R>(
+        &mut self,
+        mask: ContentMask<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.content_mask_stack.push(mask);
+        let result = f(self);
+        self.content_mask_stack.pop();
+        result
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement
@@ -5117,6 +5174,7 @@ impl Window {
         content_mask: Option<ContentMask<Pixels>>,
     ) {
         self.invalidator.debug_assert_prepaint();
+        self.pin_scroll_region();
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
@@ -6113,6 +6171,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = self.content_mask();
+        let content_mask = self.region_hitbox_mask(bounds, content_mask);
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = Hitbox {
@@ -6798,6 +6857,13 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        // What a frame shown moved registered is where it was painted.
+        if self.scroll_replayed
+            && !event.is::<crate::ScrollEvent>()
+            && self.invalidator.not_drawing()
+        {
+            self.draw(cx).clear(cx);
+        }
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
