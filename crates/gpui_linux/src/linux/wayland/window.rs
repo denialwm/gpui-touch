@@ -124,6 +124,9 @@ pub struct WaylandWindowState {
     /// mustn't outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
     bounds: Bounds<Pixels>,
+    /// Whether the user may resize the window. A toplevel they may not keeps
+    /// the size the application gives it as its minimum and maximum.
+    resizable: bool,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
     /// The focused text region's preferences, sent as the input method's
@@ -438,6 +441,14 @@ impl WaylandSurfaceState {
         }
     }
 
+    /// Makes a toplevel's minimum and maximum size this size. Other surfaces have none.
+    fn set_fixed_size(&self, width: i32, height: i32) {
+        if let WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { toplevel, .. }) = self {
+            toplevel.set_min_size(width, height);
+            toplevel.set_max_size(width, height);
+        }
+    }
+
     fn set_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
         match self {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
@@ -608,12 +619,19 @@ impl WaylandWindowState {
                 xdg_state.toplevel.set_app_id(app_id.clone());
             }
 
-            // Set max window size based on the GPU's maximum texture dimension.
-            // This prevents the window from being resized larger than what the GPU can render.
-            let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
+            if options.is_resizable {
+                // Set max window size based on the GPU's maximum texture dimension.
+                // This prevents the window from being resized larger than what the GPU can render.
+                let max_texture_size = renderer.max_texture_size() as i32;
+                xdg_state
+                    .toplevel
+                    .set_max_size(max_texture_size, max_texture_size);
+            } else {
+                // A fixed size, as dialogs have: compositors float such a window at it.
+                let size = options.bounds.size.map(|v| (f32::from(v) as i32).max(1));
+                xdg_state.toplevel.set_min_size(size.width, size.height);
+                xdg_state.toplevel.set_max_size(size.width, size.height);
+            }
         }
 
         Ok(Self {
@@ -630,6 +648,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds: options.bounds,
+            resizable: options.is_resizable,
             scale: 1.0,
             input_handler: None,
             text_input_configuration: TextInputConfiguration::default(),
@@ -1857,6 +1876,12 @@ impl PlatformWindow for WaylandWindow {
             window_geometry.size.width,
             window_geometry.size.height,
         );
+        if !state.resizable {
+            // The application changes a fixed size; the user still cannot.
+            state
+                .surface_state
+                .set_fixed_size(window_geometry.size.width, window_geometry.size.height);
+        }
 
         state
             .globals
