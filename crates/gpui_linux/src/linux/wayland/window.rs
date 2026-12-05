@@ -1609,8 +1609,18 @@ impl WaylandWindowStatePtr {
         }
 
         let state = self.state.borrow_mut();
-        if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+        // A side of 0 is a layer surface waiting for the compositor to choose
+        // it; a viewport destination of 0 is a protocol error. The configure
+        // that brings the size sets the destination.
+        let (width, height) = (
+            f32::from(size.width) as i32,
+            f32::from(size.height) as i32,
+        );
+        if let Some(viewport) = &state.viewport
+            && width > 0
+            && height > 0
+        {
+            viewport.set_destination(width, height);
         }
         update_window(state);
     }
