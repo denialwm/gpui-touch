@@ -185,7 +185,8 @@ impl BackdropBlurs {
                         fs_entry: &str,
                         format: wgpu::TextureFormat,
                         blend: Option<wgpu::BlendComponent>,
-                        topology: wgpu::PrimitiveTopology| {
+                        topology: wgpu::PrimitiveTopology,
+                        depth_stencil: Option<wgpu::DepthStencilState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
@@ -212,7 +213,7 @@ impl BackdropBlurs {
                     topology,
                     ..Default::default()
                 },
-                depth_stencil: None,
+                depth_stencil,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
@@ -229,6 +230,7 @@ impl BackdropBlurs {
             FORMAT,
             None,
             triangles,
+            None,
         );
         let gaussian = pipeline(
             "backdrop_blur_gaussian",
@@ -238,7 +240,19 @@ impl BackdropBlurs {
             FORMAT,
             None,
             triangles,
+            None,
         );
+        // Composite inside the resumed main pass so the frame does not pay for
+        // an extra full-target LOAD/STORE render pass just to drop depth.
+        let main_pass_depth = || {
+            Some(wgpu::DepthStencilState {
+                format: super::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })
+        };
         // The frame keeps what the blur does not cover...
         let clear = pipeline(
             "backdrop_blur_clear",
@@ -252,6 +266,7 @@ impl BackdropBlurs {
                 operation: wgpu::BlendOperation::Add,
             }),
             strip,
+            main_pass_depth(),
         );
         // ...and takes the blur where it does.
         let add = pipeline(
@@ -266,6 +281,7 @@ impl BackdropBlurs {
                 operation: wgpu::BlendOperation::Add,
             }),
             strip,
+            main_pass_depth(),
         );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -391,13 +407,15 @@ impl BackdropBlurs {
     }
 
     /// Blurs what `frame` holds under each of `blurs`, which must not
-    /// overlap one another: one order of the scene.
+    /// overlap one another: one order of the scene. `composite_viewport` is
+    /// the size of the target attachment the composite pass draws into.
     pub(super) fn blur(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::Texture,
         blurs: &[BackdropBlur],
+        composite_viewport: [f32; 2],
     ) -> Vec<Blurred> {
         let frame_size = [frame.width() as f32, frame.height() as f32];
         let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
@@ -476,7 +494,7 @@ impl BackdropBlurs {
 
             let radii = blur.corner_radii;
             let offset = self.push(&Composite {
-                viewport_size: frame_size,
+                viewport_size: composite_viewport,
                 origin: [left, top],
                 min_texel: record.min_texel,
                 max_texel: record.max_texel,

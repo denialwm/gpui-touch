@@ -1657,6 +1657,10 @@ impl PaintedPath {
         self.tiles.tiles().len()
     }
 
+    pub fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds.intersect(&self.paint.content_mask.bounds)
+    }
+
     pub fn append_to(
         &self,
         paints: &mut Vec<PathPaint>,
