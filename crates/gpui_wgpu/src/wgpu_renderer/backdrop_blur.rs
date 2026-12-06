@@ -20,13 +20,63 @@ const POOL_STEP: u32 = 64;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BlurPass {
-    origin: [f32; 2],
-    scale: f32,
-    sigma: f32,
-    min_texel: [f32; 2],
-    max_texel: [f32; 2],
-    texel_size: [f32; 2],
-    direction: [f32; 2],
+    uv_origin: [f32; 2],
+    uv_scale: [f32; 2],
+    min_uv: [f32; 2],
+    max_uv: [f32; 2],
+    step_uv: [f32; 2],
+    viewport_size: [f32; 2],
+    center_weight: f32,
+    tap_count: u32,
+    _pad: [u32; 2],
+    taps: [[f32; 4]; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<BlurPass>() == 128);
+
+/// Precomputes normalized center weight and paired bilinear Gaussian taps
+/// (offset, weight) out to two standard deviations, halving texture fetches
+/// and removing per-pixel `exp()` calls from `fs_gaussian`.
+fn gaussian_taps(sigma: f32) -> (f32, u32, [[f32; 4]; 4]) {
+    if !(sigma > 0.0) {
+        return (1.0, 0, [[0.0; 4]; 4]);
+    }
+    let reach = ((sigma * 2.0).ceil() as usize).min(16);
+    let inv_2s2 = -0.5 / (sigma * sigma);
+    let mut raw = [(0.0f32, 0.0f32); 16];
+    let mut total = 1.0f32;
+    for i in 1..=reach {
+        let d = i as f32;
+        let w = (inv_2s2 * d * d).exp();
+        raw[i - 1] = (d, w);
+        total += w * 2.0;
+    }
+    let inv_total = 1.0 / total;
+    let mut taps = [[0.0f32; 4]; 4];
+    let mut pair_idx = 0usize;
+    let mut idx = 0usize;
+    while idx < reach {
+        let (d1, w1) = raw[idx];
+        let (offset, weight) = if idx + 1 < reach {
+            let (d2, w2) = raw[idx + 1];
+            let w = w1 + w2;
+            idx += 2;
+            ((d1 * w1 + d2 * w2) / w, w * inv_total)
+        } else {
+            idx += 1;
+            (d1, w1 * inv_total)
+        };
+        let slot = pair_idx / 2;
+        if pair_idx % 2 == 0 {
+            taps[slot][0] = offset;
+            taps[slot][1] = weight;
+        } else {
+            taps[slot][2] = offset;
+            taps[slot][3] = weight;
+        }
+        pair_idx += 1;
+    }
+    (inv_total, pair_idx.div_ceil(2) as u32, taps)
 }
 
 /// Must match `Composite` in backdrop_composite.wgsl.
@@ -392,7 +442,10 @@ impl BackdropBlurs {
                 view: target,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    // The fullscreen pass writes every pixel in `(0..width, 0..height)`,
+                    // and later passes clamp reads to `(0.5..width-0.5, 0.5..height-0.5)`.
+                    // SAFETY: all sampled pixels in the target are overwritten before read.
+                    load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -401,6 +454,7 @@ impl BackdropBlurs {
             ..Default::default()
         });
         pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, width, height);
         pass.set_pipeline(if down { &self.down } else { &self.gaussian });
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
@@ -443,44 +497,84 @@ impl BackdropBlurs {
 
             let mut size = ((right - left) as u32, (bottom - top) as u32);
             let mut source = frame_view.clone();
-            let mut record = BlurPass {
-                origin: [left, top],
-                scale: 2.0,
-                sigma: 0.0,
-                min_texel: [0.5, 0.5],
-                max_texel: [frame_size[0] - 0.5, frame_size[1] - 0.5],
-                texel_size: texel_size(frame),
-                direction: [0.0, 0.0],
-            };
+            let mut src_origin = [left, top];
+            let mut src_min_texel = [0.5f32, 0.5f32];
+            let mut src_max_texel = [frame_size[0] - 0.5, frame_size[1] - 0.5];
+            let mut src_texel_size = texel_size(frame);
             for level in &mut slot.levels[..levels] {
                 size = (size.0.div_ceil(2), size.1.div_ceil(2));
                 let target = PooledTexture::fit(level, device, size.0, size.1);
+                let record = BlurPass {
+                    uv_origin: [
+                        src_origin[0] * src_texel_size[0],
+                        src_origin[1] * src_texel_size[1],
+                    ],
+                    uv_scale: [2.0 * src_texel_size[0], 2.0 * src_texel_size[1]],
+                    min_uv: [
+                        src_min_texel[0] * src_texel_size[0],
+                        src_min_texel[1] * src_texel_size[1],
+                    ],
+                    max_uv: [
+                        src_max_texel[0] * src_texel_size[0],
+                        src_max_texel[1] * src_texel_size[1],
+                    ],
+                    step_uv: src_texel_size,
+                    viewport_size: [size.0 as f32, size.1 as f32],
+                    center_weight: 0.0,
+                    tap_count: 0,
+                    _pad: [0; 2],
+                    taps: [[0.0; 4]; 4],
+                };
                 self.run(device, encoder, true, record, &source, &target.view, size);
                 source = target.view.clone();
-                record = BlurPass {
-                    origin: [0.0, 0.0],
-                    min_texel: [0.5, 0.5],
-                    max_texel: [size.0 as f32 - 0.5, size.1 as f32 - 0.5],
-                    texel_size: texel_size(&target.texture),
-                    ..record
-                };
+                src_origin = [0.0, 0.0];
+                src_min_texel = [0.5, 0.5];
+                src_max_texel = [size.0 as f32 - 0.5, size.1 as f32 - 0.5];
+                src_texel_size = texel_size(&target.texture);
             }
             let smallest = slot.levels[levels - 1]
                 .as_ref()
                 .expect("every halving has its texture");
             let scratch = PooledTexture::fit(&mut slot.scratch, device, size.0, size.1);
             let shrink = (1u32 << levels) as f32;
+            let (center_weight, tap_count, taps) = gaussian_taps(sigma / shrink);
             let across = BlurPass {
-                scale: 1.0,
-                sigma: sigma / shrink,
-                direction: [1.0, 0.0],
-                ..record
+                uv_origin: [0.0, 0.0],
+                uv_scale: src_texel_size,
+                min_uv: [
+                    src_min_texel[0] * src_texel_size[0],
+                    src_min_texel[1] * src_texel_size[1],
+                ],
+                max_uv: [
+                    src_max_texel[0] * src_texel_size[0],
+                    src_max_texel[1] * src_texel_size[1],
+                ],
+                step_uv: [src_texel_size[0], 0.0],
+                viewport_size: [size.0 as f32, size.1 as f32],
+                center_weight,
+                tap_count,
+                _pad: [0; 2],
+                taps,
             };
             self.run(device, encoder, false, across, &source, &scratch.view, size);
+            let scratch_texel_size = texel_size(&scratch.texture);
             let down = BlurPass {
-                texel_size: texel_size(&scratch.texture),
-                direction: [0.0, 1.0],
-                ..across
+                uv_origin: [0.0, 0.0],
+                uv_scale: scratch_texel_size,
+                min_uv: [
+                    src_min_texel[0] * scratch_texel_size[0],
+                    src_min_texel[1] * scratch_texel_size[1],
+                ],
+                max_uv: [
+                    src_max_texel[0] * scratch_texel_size[0],
+                    src_max_texel[1] * scratch_texel_size[1],
+                ],
+                step_uv: [0.0, scratch_texel_size[1]],
+                viewport_size: [size.0 as f32, size.1 as f32],
+                center_weight,
+                tap_count,
+                _pad: [0; 2],
+                taps,
             };
             self.run(
                 device,
@@ -496,9 +590,9 @@ impl BackdropBlurs {
             let offset = self.push(&Composite {
                 viewport_size: composite_viewport,
                 origin: [left, top],
-                min_texel: record.min_texel,
-                max_texel: record.max_texel,
-                texel_size: record.texel_size,
+                min_texel: src_min_texel,
+                max_texel: src_max_texel,
+                texel_size: src_texel_size,
                 scale: 1.0 / shrink,
                 opacity: blur.opacity,
                 bounds_origin: [blur.bounds.origin.x.0, blur.bounds.origin.y.0],

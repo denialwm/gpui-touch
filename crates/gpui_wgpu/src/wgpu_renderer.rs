@@ -1504,8 +1504,13 @@ impl WgpuRendererCore {
                 )
             })?;
         // Half-float targets are unavailable on the GL instance transport.
-        let readable = readable
-            .filter(|_| !scene.backdrop_blurs.is_empty() && !self.uses_texture_instance_data);
+        // Clipped-out or zero-opacity backdrop blurs need neither a pass break
+        // nor disabling the opaque depth prepass.
+        let has_visible_blur = scene.backdrop_blurs.iter().any(|blur| {
+            blur.opacity > 0.0 && !blur.bounds.intersect(&blur.content_mask.bounds).is_empty()
+        });
+        let readable =
+            readable.filter(|_| has_visible_blur && !self.uses_texture_instance_data);
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
@@ -1842,6 +1847,13 @@ impl WgpuRendererCore {
                                 .count();
                             let (group, rest) = blurs.split_at(same_order);
                             blurs = rest;
+                            let any_visible = group.iter().any(|blur| {
+                                blur.opacity > 0.0
+                                    && !blur.bounds.intersect(&blur.content_mask.bounds).is_empty()
+                            });
+                            if !any_visible {
+                                continue;
+                            }
 
                             drop(pass);
                             let resources = &mut self.resources;
