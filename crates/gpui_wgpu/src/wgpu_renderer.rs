@@ -1530,8 +1530,7 @@ impl WgpuRendererCore {
         self.ensure_depth_texture(size);
         let batches: SmallVec<[PrimitiveBatch; 32]> = scene.batches().collect();
         let scoped_overlay = readable.and_then(|frame| {
-            let needed = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
-            if !frame.usage().contains(needed) {
+            if !frame.usage().contains(wgpu::TextureUsages::COPY_DST) {
                 return None;
             }
             let (bi, rw, rh) = Self::scoped_overlay_region(scene, &batches, size)?;
@@ -1809,26 +1808,40 @@ impl WgpuRendererCore {
                                 group,
                                 [rw as f32, rh as f32],
                             );
-                            encoder.copy_texture_to_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: frame,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: o_tex,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::Extent3d {
-                                    width: rw,
-                                    height: rh,
-                                    depth_or_array_layers: 1,
-                                },
+                            let frame_copy = backdrop_blurs.prepare_copy(
+                                &resources.device,
+                                frame,
+                                [rw as f32, rh as f32],
                             );
-                            pass = continue_main_pass(&mut encoder, o_view, Some(o_depth));
+                            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("overlay_pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: o_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        // `copy_frame` overwrites every pixel of `o_tex`
+                                        // before any blur composite or overlay draw reads it.
+                                        // SAFETY: all pixels in `(0..rw, 0..rh)` are overwritten.
+                                        load: wgpu::LoadOp::DontCare(unsafe {
+                                            wgpu::LoadOpDontCare::enabled()
+                                        }),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: Some(
+                                    wgpu::RenderPassDepthStencilAttachment {
+                                        view: o_depth,
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(0.0),
+                                            store: wgpu::StoreOp::Discard,
+                                        }),
+                                        stencil_ops: None,
+                                    },
+                                ),
+                                ..Default::default()
+                            });
+                            backdrop_blurs.copy_frame(&frame_copy, &mut pass);
                             backdrop_blurs.composite(&blurred, &mut pass);
                             pass.set_bind_group(0, &overlay_globals_bind_group, &[]);
                             viewport_width = rw as f32;
@@ -3487,6 +3500,58 @@ mod tests {
             reference_image.as_raw(),
             "scoped overlay blur output must match full-frame continue_main_pass bit-for-bit"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_box_downsample_blurs_across_all_levels() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(256, 128);
+        // Radii hitting levels 1 (2x), 2 (4x), 3 (8x), and 4 (4x + 4x = 16x).
+        for radius in [8.0f32, 18.0, 40.0, 80.0] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 128.0, 128.0, gpui::red()));
+            scene.insert_primitive(solid_quad(128.0, 0.0, 128.0, 128.0, gpui::blue()));
+            let blur_bounds = Bounds {
+                origin: Point {
+                    x: 16.0.into(),
+                    y: 16.0.into(),
+                },
+                size: Size {
+                    width: 224.0.into(),
+                    height: 96.0.into(),
+                },
+            };
+            scene.insert_primitive(gpui::BackdropBlur {
+                order: 0,
+                blur_radius: radius.into(),
+                bounds: blur_bounds,
+                content_mask: ContentMask {
+                    bounds: blur_bounds,
+                },
+                corner_radii: Corners::all(8.0.into()),
+                opacity: 1.0,
+            });
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size)?;
+            let [r, g, b, a] = image.get_pixel(128, 64).0;
+            assert!(
+                (80..=175).contains(&r) && (80..=175).contains(&b) && g < 8 && a == 255,
+                "radius={radius}: seam pixel {:?}",
+                [r, g, b, a]
+            );
+            assert!(
+                image.get_pixel(24, 64).0[0] > 200,
+                "radius={radius}: left pixel {:?}",
+                image.get_pixel(24, 64).0
+            );
+            assert!(
+                image.get_pixel(232, 64).0[2] > 200,
+                "radius={radius}: right pixel {:?}",
+                image.get_pixel(232, 64).0
+            );
+        }
         Ok(())
     }
 

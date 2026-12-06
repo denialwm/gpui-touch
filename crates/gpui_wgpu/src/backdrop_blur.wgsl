@@ -46,18 +46,43 @@ fn read(uv: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(t_source, s_source, clamp(uv, blur_pass.min_uv, blur_pass.max_uv), 0.0);
 }
 
-// Halves: each destination pixel covers 2x2 source texels. Five bilinear
-// reads (dual Kawase) weigh a 4x4 neighbourhood, which keeps content that
-// scrolls under a still rectangle from shimmering.
+// Downsamples by 2x (tap_count == 0, 5-tap Dual Kawase), 4x (tap_count == 2,
+// exact 2x2 bilinear box over 4x4 texels), or 8x (tap_count == 4, exact 4x4
+// bilinear box over 8x8 texels) in a single render pass.
 @fragment
 fn fs_down(input: BlurVarying) -> @location(0) vec4<f32> {
     let d = blur_pass.step_uv;
+    if (blur_pass.tap_count == 2u) {
+        let sum = read(input.uv + vec2<f32>(-d.x, -d.y))
+            + read(input.uv + vec2<f32>(d.x, -d.y))
+            + read(input.uv + vec2<f32>(-d.x, d.y))
+            + read(input.uv + vec2<f32>(d.x, d.y));
+        return sum * 0.25;
+    }
+    if (blur_pass.tap_count == 4u) {
+        var sum = vec4<f32>(0.0);
+        for (var yi = 0; yi < 4; yi += 1) {
+            let oy = (f32(yi) * 2.0 - 3.0) * d.y;
+            for (var xi = 0; xi < 4; xi += 1) {
+                let ox = (f32(xi) * 2.0 - 3.0) * d.x;
+                sum += read(input.uv + vec2<f32>(ox, oy));
+            }
+        }
+        return sum * 0.0625;
+    }
     let sum = read(input.uv) * 4.0
         + read(input.uv + vec2<f32>(-d.x, -d.y))
         + read(input.uv + vec2<f32>(d.x, -d.y))
         + read(input.uv + vec2<f32>(-d.x, d.y))
         + read(input.uv + vec2<f32>(d.x, d.y));
     return sum * 0.125;
+}
+
+// Exact texel copy from `frame` into the scoped overlay render pass under
+// `LoadOp::DontCare`, avoiding a separate transfer pass and DRAM tile preload.
+@fragment
+fn fs_copy(input: BlurVarying) -> @location(0) vec4<f32> {
+    return textureLoad(t_source, vec2<i32>(input.position.xy), 0);
 }
 
 // One direction of the Gaussian, using CPU-precomputed paired bilinear taps

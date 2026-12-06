@@ -139,35 +139,38 @@ impl PooledTexture {
     }
 }
 
-/// Uniform bytes one blur takes: its halvings and two Gaussian passes, then
-/// the composite, each record starting on `alignment`. A record larger than
-/// the alignment takes more than one step of it: the composite does where
-/// the alignment is 64.
+/// Uniform bytes one blur takes: up to two box-downsample passes and two
+/// Gaussian passes, then the composite, each record starting on `alignment`.
 fn bytes_per_blur(alignment: u64) -> u64 {
     let record = |size: usize| (size as u64).next_multiple_of(alignment);
-    (MAX_LEVELS as u64 + 2) * record(std::mem::size_of::<BlurPass>())
-        + record(std::mem::size_of::<Composite>())
+    4 * record(std::mem::size_of::<BlurPass>()) + record(std::mem::size_of::<Composite>())
 }
 
 fn texel_size(texture: &wgpu::Texture) -> [f32; 2] {
     [1.0 / texture.width() as f32, 1.0 / texture.height() as f32]
 }
 
-/// The textures of one blur in a group: one per halving and one for the
-/// Gaussian's first direction.
+/// The textures of one blur in a group: at most two downsample targets (one
+/// for levels 1..=3, two 4x steps for level 4) and one for the Gaussian's
+/// first direction.
 #[derive(Default)]
 struct Slot {
-    levels: [Option<PooledTexture>; MAX_LEVELS],
+    levels: [Option<PooledTexture>; 2],
     scratch: Option<PooledTexture>,
 }
 
 /// A blur ready under the frame, put back once the main pass resumes.
 pub(super) struct Blurred(wgpu::BindGroup);
 
+/// Bound frame texture ready for an in-pass `fs_copy` blit into the scoped
+/// overlay target.
+pub(super) struct FrameCopy(wgpu::BindGroup);
+
 pub(super) struct BackdropBlurs {
     layout: wgpu::BindGroupLayout,
     down: wgpu::RenderPipeline,
     gaussian: wgpu::RenderPipeline,
+    copy: wgpu::RenderPipeline,
     clear: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -303,6 +306,16 @@ impl BackdropBlurs {
                 bias: wgpu::DepthBiasState::default(),
             })
         };
+        let copy = pipeline(
+            "backdrop_blur_copy",
+            &passes,
+            "vs_fullscreen",
+            "fs_copy",
+            surface_format,
+            None,
+            triangles,
+            main_pass_depth(),
+        );
         // The frame keeps what the blur does not cover...
         let clear = pipeline(
             "backdrop_blur_clear",
@@ -346,6 +359,7 @@ impl BackdropBlurs {
             layout,
             down,
             gaussian,
+            copy,
             clear,
             add,
             sampler,
@@ -365,10 +379,12 @@ impl BackdropBlurs {
         })
     }
 
-    /// Makes room for the uniform records of `count` blurs.
+    /// Makes room for the uniform records of `count` blurs plus one optional
+    /// scoped-overlay frame copy.
     pub(super) fn begin_frame(&mut self, device: &wgpu::Device, count: usize) {
         self.staged.clear();
-        let needed = count as u64 * bytes_per_blur(self.alignment);
+        let copy_bytes = (std::mem::size_of::<BlurPass>() as u64).next_multiple_of(self.alignment);
+        let needed = count as u64 * bytes_per_blur(self.alignment) + copy_bytes;
         if self.uniforms.size() < needed {
             self.uniforms = Self::create_uniforms(device, needed.next_power_of_two());
         }
@@ -495,21 +511,32 @@ impl BackdropBlurs {
             // Halve until the Gaussian left is a few texels wide.
             let levels = (sigma / 2.0).log2().floor().clamp(1.0, MAX_LEVELS as f32) as usize;
 
+            // Collapse sequential 2x halvings into direct box downsamples:
+            // levels 1 -> 2x (1 pass), 2 -> 4x (1 pass), 3 -> 8x (1 pass),
+            // 4 -> 4x then 4x (2 passes).
+            let steps: &[(u32, u32)] = match levels {
+                1 => &[(2, 0)],
+                2 => &[(4, 2)],
+                3 => &[(8, 4)],
+                _ => &[(4, 2), (4, 2)],
+            };
+
             let mut size = ((right - left) as u32, (bottom - top) as u32);
             let mut source = frame_view.clone();
             let mut src_origin = [left, top];
             let mut src_min_texel = [0.5f32, 0.5f32];
             let mut src_max_texel = [frame_size[0] - 0.5, frame_size[1] - 0.5];
             let mut src_texel_size = texel_size(frame);
-            for level in &mut slot.levels[..levels] {
-                size = (size.0.div_ceil(2), size.1.div_ceil(2));
+            for (&(factor, tap_count), level) in steps.iter().zip(&mut slot.levels[..steps.len()]) {
+                size = (size.0.div_ceil(factor), size.1.div_ceil(factor));
                 let target = PooledTexture::fit(level, device, size.0, size.1);
+                let f = factor as f32;
                 let record = BlurPass {
                     uv_origin: [
                         src_origin[0] * src_texel_size[0],
                         src_origin[1] * src_texel_size[1],
                     ],
-                    uv_scale: [2.0 * src_texel_size[0], 2.0 * src_texel_size[1]],
+                    uv_scale: [f * src_texel_size[0], f * src_texel_size[1]],
                     min_uv: [
                         src_min_texel[0] * src_texel_size[0],
                         src_min_texel[1] * src_texel_size[1],
@@ -521,7 +548,7 @@ impl BackdropBlurs {
                     step_uv: src_texel_size,
                     viewport_size: [size.0 as f32, size.1 as f32],
                     center_weight: 0.0,
-                    tap_count: 0,
+                    tap_count,
                     _pad: [0; 2],
                     taps: [[0.0; 4]; 4],
                 };
@@ -532,9 +559,9 @@ impl BackdropBlurs {
                 src_max_texel = [size.0 as f32 - 0.5, size.1 as f32 - 0.5];
                 src_texel_size = texel_size(&target.texture);
             }
-            let smallest = slot.levels[levels - 1]
+            let smallest = slot.levels[steps.len() - 1]
                 .as_ref()
-                .expect("every halving has its texture");
+                .expect("every downsample step has its texture");
             let scratch = PooledTexture::fit(&mut slot.scratch, device, size.0, size.1);
             let shrink = (1u32 << levels) as f32;
             let (center_weight, tap_count, taps) = gaussian_taps(sigma / shrink);
@@ -615,6 +642,39 @@ impl BackdropBlurs {
 
         self.slots = slots;
         blurred
+    }
+
+    /// Prepares a bind group that copies `(0..viewport)` from `frame` into
+    /// the scoped overlay pass via `copy_frame` under `LoadOp::DontCare`.
+    pub(super) fn prepare_copy(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &wgpu::Texture,
+        viewport: [f32; 2],
+    ) -> FrameCopy {
+        let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
+        let record = BlurPass {
+            uv_origin: [0.0, 0.0],
+            uv_scale: [0.0, 0.0],
+            min_uv: [0.0, 0.0],
+            max_uv: [0.0, 0.0],
+            step_uv: [0.0, 0.0],
+            viewport_size: viewport,
+            center_weight: 0.0,
+            tap_count: 0,
+            _pad: [0; 2],
+            taps: [[0.0; 4]; 4],
+        };
+        let offset = self.push(&record);
+        FrameCopy(self.bind_group::<BlurPass>(device, offset, &frame_view))
+    }
+
+    /// Blits the top-left overlay region from `frame` into the current render
+    /// pass, replacing `copy_texture_to_texture` + `LoadOp::Load`.
+    pub(super) fn copy_frame(&self, copy: &FrameCopy, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.copy);
+        pass.set_bind_group(0, &copy.0, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Puts `blurred` back into the frame the main pass draws to.
