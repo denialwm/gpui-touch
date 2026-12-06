@@ -104,6 +104,12 @@ impl RenderImage {
     pub fn frame_count(&self) -> usize {
         self.data.len()
     }
+
+    /// Consume this image and return its underlying frames so callers streaming
+    /// live video or camera previews can recycle the pixel buffers.
+    pub fn into_frames(self) -> SmallVec<[Frame; 1]> {
+        self.data
+    }
 }
 
 impl fmt::Debug for RenderImage {
