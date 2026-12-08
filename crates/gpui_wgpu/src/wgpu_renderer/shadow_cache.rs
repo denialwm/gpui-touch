@@ -8,7 +8,7 @@
 
 use crate::shader_modules::{self, ShaderModules};
 use bytemuck::{Pod, Zeroable};
-use gpui::{Bounds, ScaledPixels, Shadow};
+use gpui::{Bounds, ScaledPixels, Scene, Shadow};
 use gpui_util::collections::FxHashMap;
 use std::f32::consts::PI;
 
@@ -25,10 +25,11 @@ struct CachedShadowInstance {
     color: [f32; 4],
     center_and_outer_half_uv: [f32; 4],
     uv_min_and_max: [f32; 4],
-    inv_step_uv: [f32; 4],
+    cutout_center_and_inner: [f32; 4],
+    step_and_cutout_radius: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<CachedShadowInstance>() == 80);
+const _: () = assert!(std::mem::size_of::<CachedShadowInstance>() == 96);
 
 /// Cache key for a symmetric uniform-radius blurred rounded rectangle.
 /// `key_w == 0` / `key_h == 0` means that axis is wide enough to be 9-sliced
@@ -54,8 +55,8 @@ struct CachedTile {
 /// Resolution of a shadow in `scene.shadows` for the current frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShadowSlot {
-    /// Drawn via the cached shadow atlas at this instance index.
-    Cached(u32),
+    /// Drawn via the cached shadow atlas using `start..(start + count)` strip instances.
+    Cached { start: u32, count: u32 },
     /// Fully culled (invisible / empty clipped bounds); skip drawing.
     Culled,
     /// Falls back to the analytic shadow pipelines.
@@ -452,6 +453,11 @@ impl ShadowCache {
         self.tiles.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
     fn get_or_rasterize(
         &mut self,
         queue: &wgpu::Queue,
@@ -591,13 +597,107 @@ impl ShadowCache {
         Some(tile)
     }
 
-    /// Prepares cached shadow instances for all eligible shadows in `shadows`.
+    /// Finds the casting element (`BackdropBlur` or `Quad`) painted immediately
+    /// after `shadow` so the shadow can be clipped to its exterior (CSS
+    /// `box-shadow` semantics) and its interior punched out into 4 strips.
+    fn find_casting_element(
+        shadow: &Shadow,
+        scene: &Scene,
+        blur_cursor: &mut usize,
+        quad_cursor: &mut usize,
+    ) -> Option<(Bounds<ScaledPixels>, f32)> {
+        let max_order = shadow.order.saturating_add(4);
+        let sw = shadow.shape_bounds.size.width.0;
+        let sh = shadow.shape_bounds.size.height.0;
+        let sr = shadow.shape_corner_radii;
+
+        while *blur_cursor < scene.backdrop_blurs.len()
+            && scene.backdrop_blurs[*blur_cursor].order < shadow.order
+        {
+            *blur_cursor += 1;
+        }
+        for blur in &scene.backdrop_blurs[*blur_cursor..] {
+            if blur.order > max_order {
+                break;
+            }
+            if blur.content_mask == shadow.content_mask
+                && blur.corner_radii == sr
+                && (blur.bounds.size.width.0 - sw).abs() <= 2.0
+                && (blur.bounds.size.height.0 - sh).abs() <= 2.0
+                && !blur.bounds.intersect(&shadow.shape_bounds).is_empty()
+            {
+                let r = sr
+                    .top_left
+                    .0
+                    .min(0.5 * blur.bounds.size.width.0.min(blur.bounds.size.height.0));
+                return Some((blur.bounds, r));
+            }
+        }
+
+        while *quad_cursor < scene.quads.len() && scene.quads[*quad_cursor].order < shadow.order {
+            *quad_cursor += 1;
+        }
+        for quad in &scene.quads[*quad_cursor..] {
+            if quad.order > max_order {
+                break;
+            }
+            // Note: GPUI splits rounded quads into unrounded center + rounded
+            // edge strips with tighter per-strip content masks, so match on
+            // `corner_radii`, `bounds` size, and spatial overlap rather than
+            // exact `content_mask` equality.
+            if quad.corner_radii == sr
+                && (quad.bounds.size.width.0 - sw).abs() <= 2.0
+                && (quad.bounds.size.height.0 - sh).abs() <= 2.0
+                && !quad.bounds.intersect(&shadow.shape_bounds).is_empty()
+            {
+                let r = sr
+                    .top_left
+                    .0
+                    .min(0.5 * quad.bounds.size.width.0.min(quad.bounds.size.height.0));
+                return Some((quad.bounds, r));
+            }
+        }
+        None
+    }
+
+    /// Computes the largest axis-aligned rectangle strictly inside a rounded
+    /// rectangle (`sdf <= -1.0` everywhere inside) so 4 perimeter strips omit
+    /// all interior pixels without clipping any antialiased corner pixels.
+    fn inner_cutout_hole(bounds: Bounds<ScaledPixels>, radius: f32) -> Option<[f32; 4]> {
+        let e_l = bounds.origin.x.0;
+        let e_t = bounds.origin.y.0;
+        let e_r = e_l + bounds.size.width.0;
+        let e_b = e_t + bounds.size.height.0;
+        let inset_r = radius.ceil().max(1.0);
+        let inset_1 = 1.0f32;
+
+        // Choice A: full horizontal width (minus 1 px) between top/bottom corner arcs.
+        let a_w = (e_r - e_l) - 2.0 * inset_1;
+        let a_h = (e_b - e_t) - 2.0 * inset_r;
+        let area_a = if a_w > 0.0 && a_h > 0.0 { a_w * a_h } else { 0.0 };
+
+        // Choice B: full vertical height (minus 1 px) between left/right corner arcs.
+        let b_w = (e_r - e_l) - 2.0 * inset_r;
+        let b_h = (e_b - e_t) - 2.0 * inset_1;
+        let area_b = if b_w > 0.0 && b_h > 0.0 { b_w * b_h } else { 0.0 };
+
+        if area_a <= 0.0 && area_b <= 0.0 {
+            return None;
+        }
+        if area_b >= area_a {
+            Some([e_l + inset_r, e_t + inset_1, e_r - inset_r, e_b - inset_1])
+        } else {
+            Some([e_l + inset_1, e_t + inset_r, e_r - inset_1, e_b - inset_r])
+        }
+    }
+
+    /// Prepares cached shadow instances for all eligible shadows in `scene`.
     /// Must be called before encoding render passes for the frame.
     pub(super) fn prepare_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        shadows: &[Shadow],
+        scene: &Scene,
     ) {
         if self.reset_next_frame {
             self.allocator.clear();
@@ -606,11 +706,13 @@ impl ShadowCache {
         }
         self.instances.clear();
         self.slots.clear();
-        self.slots.reserve(shadows.len());
+        self.slots.reserve(scene.shadows.len());
 
         let inv_atlas = 1.0 / ATLAS_SIZE as f32;
+        let mut blur_cursor = 0usize;
+        let mut quad_cursor = 0usize;
 
-        for shadow in shadows {
+        for shadow in &scene.shadows {
             let eligible = !shadow.inset.as_bool()
                 && shadow.blur_radius.0 >= 1.0
                 && shadow.shape_corner_radii.top_left == shadow.shape_corner_radii.top_right
@@ -666,14 +768,29 @@ impl ShadowCache {
             let uv_max_x = (tile.atlas_x as f32 + tile.width as f32 - 0.5) * inv_atlas;
             let uv_max_y = (tile.atlas_y as f32 + tile.height as f32 - 0.5) * inv_atlas;
 
-            let idx = self.instances.len() as u32;
-            self.instances.push(CachedShadowInstance {
-                draw_bounds: [
-                    clipped.origin.x.0,
-                    clipped.origin.y.0,
-                    clipped.size.width.0,
-                    clipped.size.height.0,
-                ],
+            let casting = Self::find_casting_element(
+                shadow,
+                scene,
+                &mut blur_cursor,
+                &mut quad_cursor,
+            );
+            let (cutout_center_and_inner, cutout_radius, hole) = match casting {
+                Some((elem, r)) => {
+                    let half_w = 0.5 * elem.size.width.0;
+                    let half_h = 0.5 * elem.size.height.0;
+                    let cci = [
+                        elem.origin.x.0 + half_w,
+                        elem.origin.y.0 + half_h,
+                        half_w - r,
+                        half_h - r,
+                    ];
+                    (cci, r, Self::inner_cutout_hole(elem, r))
+                }
+                None => ([0.0; 4], -1.0, None),
+            };
+
+            let base = CachedShadowInstance {
+                draw_bounds: [0.0; 4],
                 color: [rgba.r, rgba.g, rgba.b, rgba.a],
                 center_and_outer_half_uv: [
                     center_x,
@@ -682,9 +799,52 @@ impl ShadowCache {
                     outer_half_y * inv_step_uv,
                 ],
                 uv_min_and_max: [uv_min_x, uv_min_y, uv_max_x, uv_max_y],
-                inv_step_uv: [inv_step_uv, 0.0, 0.0, 0.0],
-            });
-            self.slots.push(ShadowSlot::Cached(idx));
+                cutout_center_and_inner,
+                step_and_cutout_radius: [inv_step_uv, cutout_radius, 0.0, 0.0],
+            };
+
+            let start = self.instances.len() as u32;
+            let l = clipped.origin.x.0;
+            let t = clipped.origin.y.0;
+            let r = l + clipped.size.width.0;
+            let b = t + clipped.size.height.0;
+
+            let mut push_strip = |x0: f32, y0: f32, x1: f32, y1: f32| {
+                let w = x1 - x0;
+                let h = y1 - y0;
+                if w > 0.0 && h > 0.0 {
+                    self.instances.push(CachedShadowInstance {
+                        draw_bounds: [x0, y0, w, h],
+                        ..base
+                    });
+                }
+            };
+
+            if let Some([h_l, h_t, h_r, h_b]) = hole
+                && h_r > l
+                && h_l < r
+                && h_b > t
+                && h_t < b
+            {
+                let cl_l = h_l.clamp(l, r);
+                let cl_r = h_r.clamp(l, r);
+                let cl_t = h_t.clamp(t, b);
+                let cl_b = h_b.clamp(t, b);
+                // Top, bottom, left, and right non-overlapping perimeter strips.
+                push_strip(l, t, r, cl_t);
+                push_strip(l, cl_b, r, b);
+                push_strip(l, cl_t, cl_l, cl_b);
+                push_strip(cl_r, cl_t, r, cl_b);
+            } else {
+                push_strip(l, t, r, b);
+            }
+
+            let count = self.instances.len() as u32 - start;
+            if count == 0 {
+                self.slots.push(ShadowSlot::Culled);
+            } else {
+                self.slots.push(ShadowSlot::Cached { start, count });
+            }
         }
 
         if self.instances.is_empty() {

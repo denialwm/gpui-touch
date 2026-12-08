@@ -1796,7 +1796,7 @@ impl WgpuRendererCore {
                 &resources.bind_group_layouts.globals,
                 has_opaque_quad,
             );
-            cache.prepare_frame(&resources.device, &resources.queue, &scene.shadows);
+            cache.prepare_frame(&resources.device, &resources.queue, scene);
         }
 
         let depth_view = has_opaque_quad.then(|| {
@@ -1992,23 +1992,31 @@ impl WgpuRendererCore {
                                         run_start += 1;
                                         continue;
                                     }
-                                    ShadowSlot::Cached(first_cached) => {
+                                    ShadowSlot::Cached {
+                                        start: first_start,
+                                        count: first_count,
+                                    } => {
+                                        let mut total_instances = first_count;
                                         let mut run_end = run_start + 1;
-                                        while run_end < range.end
-                                            && matches!(
-                                                cache.slots()[run_end],
-                                                ShadowSlot::Cached(_)
-                                            )
-                                        {
-                                            run_end += 1;
+                                        while run_end < range.end {
+                                            if let ShadowSlot::Cached { count, .. } =
+                                                cache.slots()[run_end]
+                                            {
+                                                total_instances += count;
+                                                run_end += 1;
+                                            } else {
+                                                break;
+                                            }
                                         }
-                                        let count = (run_end - run_start) as u32;
                                         if !bound_cache {
                                             pass.set_bind_group(1, cache.bind_group(), &[]);
                                             bound_cache = true;
                                         }
                                         pass.set_pipeline(cache.pipeline(has_opaque_quad));
-                                        pass.draw(0..4, first_cached..(first_cached + count));
+                                        pass.draw(
+                                            0..4,
+                                            first_start..(first_start + total_instances),
+                                        );
                                         run_start = run_end;
                                         continue;
                                     }
@@ -4803,6 +4811,147 @@ mod tests {
         assert_eq!(
             count_before, count_after,
             "large 9-sliced shadows with same (radius, blur) should reuse one cached tile"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hollow_cached_shadow_clips_interior_and_matches_exterior() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(512, 512);
+        let full = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 512.0.into(),
+                height: 512.0.into(),
+            },
+        };
+        let elem_bounds = Bounds {
+            origin: Point {
+                x: 80.0.into(),
+                y: 120.0.into(),
+            },
+            size: Size {
+                width: 352.0.into(),
+                height: 240.0.into(),
+            },
+        };
+        // Shadow shifted down 10 px, matching denial-look's vertical offset.
+        let shape_bounds = Bounds {
+            origin: Point {
+                x: 80.0.into(),
+                y: 130.0.into(),
+            },
+            size: elem_bounds.size,
+        };
+        let blur = 32.0f32;
+        let radius = 36.0f32;
+        let radii = Corners::all(radius.into());
+
+        // Hollow scene: shadow followed by its casting translucent element quad.
+        let mut hollow_scene = Scene::default();
+        hollow_scene.insert_primitive(solid_quad(0.0, 0.0, 512.0, 512.0, gpui::white()));
+        hollow_scene.insert_primitive(gpui::Shadow {
+            order: 0,
+            blur_radius: blur.into(),
+            bounds: shape_bounds.dilate((blur * 3.0).into()),
+            corner_radii: Corners::default(),
+            shape_bounds,
+            shape_corner_radii: radii,
+            content_mask: ContentMask { bounds: full },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.4,
+            },
+            inset: false.into(),
+            pad: 0,
+        });
+        // Transparent fill + thin border so interior stays white if shadow is clipped out.
+        hollow_scene.insert_primitive(gpui::Quad {
+            order: 0,
+            bounds: elem_bounds,
+            content_mask: ContentMask { bounds: full },
+            background: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: 0.01,
+            }
+            .into(),
+            border_color: gpui::transparent_black(),
+            corner_radii: radii,
+            border_widths: Edges::default(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+        hollow_scene.finish();
+
+        // Reference scene without casting quad: renders the unclipped cached shadow.
+        let mut unclipped_scene = Scene::default();
+        unclipped_scene.insert_primitive(solid_quad(0.0, 0.0, 512.0, 512.0, gpui::white()));
+        unclipped_scene.insert_primitive(gpui::Shadow {
+            order: 0,
+            blur_radius: blur.into(),
+            bounds: shape_bounds.dilate((blur * 3.0).into()),
+            corner_radii: Corners::default(),
+            shape_bounds,
+            shape_corner_radii: radii,
+            content_mask: ContentMask { bounds: full },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.4,
+            },
+            inset: false.into(),
+            pad: 0,
+        });
+        unclipped_scene.finish();
+
+        let hollow_img = renderer.render_scene_to_image(&hollow_scene, size)?;
+        assert_eq!(
+            renderer
+                .core
+                .resources
+                .shadow_cache
+                .as_ref()
+                .expect("shadow cache active")
+                .instance_count(),
+            4,
+            "hollow shadow should emit 4 perimeter strips"
+        );
+        let unclipped_img = renderer.render_scene_to_image(&unclipped_scene, size)?;
+
+        // Interior of the casting element must remain untouched white (no shadow bleed).
+        assert_eq!(hollow_img.get_pixel(256, 240).0, [255, 255, 255, 255]);
+        assert_eq!(hollow_img.get_pixel(130, 170).0, [255, 255, 255, 255]);
+        assert!(
+            unclipped_img.get_pixel(256, 240).0[0] < 180,
+            "unclipped reference should be darkened inside"
+        );
+
+        // Exterior pixels (outside elem_bounds by >= 2 px) must match unclipped shadow exactly.
+        let mut max_ext_diff = 0u8;
+        for y in 0..512u32 {
+            for x in 0..512u32 {
+                let outside = x < 78 || x > 434 || y < 118 || y > 362;
+                if outside {
+                    let a = hollow_img.get_pixel(x, y).0;
+                    let b = unclipped_img.get_pixel(x, y).0;
+                    for c in 0..4 {
+                        max_ext_diff = max_ext_diff.max(a[c].abs_diff(b[c]));
+                    }
+                }
+            }
+        }
+        assert!(
+            max_ext_diff <= 1,
+            "hollow shadow exterior differed from unclipped shadow by {max_ext_diff}"
         );
         Ok(())
     }
