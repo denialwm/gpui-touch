@@ -78,6 +78,75 @@ pub struct Scene {
     region_operations: Vec<PaintOperation>,
     /// The scroll view being painted, while one is.
     active_region: Option<ActiveRegion>,
+    /// Reusable buffer for `(key, index)` sorting in [`Self::finish`].
+    sort_keys: Vec<(u64, u32)>,
+    /// Pre-sorted static and moving primitive segments for [`Self::move_regions`].
+    replay_cache: Option<ReplayCache>,
+}
+
+#[derive(Default)]
+struct ReplaySegment {
+    shadows: Vec<Shadow>,
+    quads: Vec<Quad>,
+    paths: Vec<PaintedPath>,
+    underlines: Vec<Underline>,
+    monochrome_sprites: Vec<MonochromeSprite>,
+    subpixel_sprites: Vec<SubpixelSprite>,
+    polychrome_sprites: Vec<PolychromeSprite>,
+    surfaces: Vec<PaintSurface>,
+    backdrop_blurs: Vec<BackdropBlur>,
+}
+
+impl ReplaySegment {
+    fn push(&mut self, primitive: &Primitive) {
+        match primitive {
+            Primitive::Shadow(shadow) => self.shadows.push(*shadow),
+            Primitive::Quad(quad) => self.quads.push(*quad),
+            Primitive::Path(path) => self.paths.push(path.clone()),
+            Primitive::Underline(underline) => self.underlines.push(*underline),
+            Primitive::MonochromeSprite(sprite) => self.monochrome_sprites.push(*sprite),
+            Primitive::SubpixelSprite(sprite) => self.subpixel_sprites.push(*sprite),
+            Primitive::PolychromeSprite(sprite) => self.polychrome_sprites.push(*sprite),
+            Primitive::Surface(surface) => self.surfaces.push(surface.clone()),
+            Primitive::BackdropBlur(blur) => self.backdrop_blurs.push(*blur),
+            Primitive::NativeView(_) => {}
+        }
+    }
+
+    fn sort(&mut self, keys: &mut Vec<(u64, u32)>) {
+        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
+        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        self.paths.sort_by_key(|path| path.order);
+        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
+        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
+            (sprite.order, sprite.tile.texture_id.index)
+        });
+        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
+            (sprite.order, sprite.tile.texture_id.index)
+        });
+        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
+            (sprite.order, sprite.tile.texture_id.index)
+        });
+        self.surfaces.sort_by_key(|surface| surface.order);
+        self.backdrop_blurs.sort_by_key(|blur| blur.order);
+    }
+}
+
+struct ReplayCache {
+    ranges: SmallVec<[(Range<usize>, Range<usize>); 2]>,
+    statics: SmallVec<[ReplaySegment; 3]>,
+    regions: SmallVec<[ReplaySegment; 2]>,
+}
+
+impl ReplayCache {
+    fn matches(&self, moves: &[RegionMove]) -> bool {
+        self.ranges.len() == moves.len()
+            && self
+                .ranges
+                .iter()
+                .zip(moves)
+                .all(|((ops, store), m)| *ops == m.region.ops && *store == m.region.store)
+    }
 }
 
 /// What a scroll view painted inside itself: kept so that a frame in which
@@ -140,6 +209,7 @@ impl Scene {
         self.animations.clear();
         self.region_operations.clear();
         self.active_region = None;
+        self.replay_cache = None;
     }
 
     /// Starts keeping what is painted, until [`Self::end_region`], as a
@@ -184,6 +254,57 @@ impl Scene {
     /// painting order, moved and clipped as it says.
     pub(crate) fn move_regions(&mut self, moves: &[RegionMove]) {
         debug_assert!(self.can_move_regions() && self.layer_stack.is_empty());
+
+        let cache_valid = self
+            .replay_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches(moves));
+        if !cache_valid {
+            let mut ranges = SmallVec::with_capacity(moves.len());
+            let mut statics = SmallVec::with_capacity(moves.len() + 1);
+            let mut regions = SmallVec::with_capacity(moves.len());
+            let mut next = 0;
+            for moved in moves {
+                debug_assert!(moved.region.ops.start >= next);
+                ranges.push((moved.region.ops.clone(), moved.region.store.clone()));
+                let mut seg = ReplaySegment::default();
+                for op in &self.paint_operations[next..moved.region.ops.start] {
+                    if let PaintOperation::Primitive(primitive) = op
+                        && !primitive.clipped_bounds().is_empty()
+                    {
+                        seg.push(primitive);
+                    }
+                }
+                seg.sort(&mut self.sort_keys);
+                statics.push(seg);
+                next = moved.region.ops.end;
+
+                let mut reg = ReplaySegment::default();
+                for op in &self.region_operations[moved.region.store.clone()] {
+                    if let PaintOperation::Primitive(primitive) = op {
+                        reg.push(primitive);
+                    }
+                }
+                reg.sort(&mut self.sort_keys);
+                regions.push(reg);
+            }
+            let mut tail = ReplaySegment::default();
+            for op in &self.paint_operations[next..self.paint_operations.len()] {
+                if let PaintOperation::Primitive(primitive) = op
+                    && !primitive.clipped_bounds().is_empty()
+                {
+                    tail.push(primitive);
+                }
+            }
+            tail.sort(&mut self.sort_keys);
+            statics.push(tail);
+            self.replay_cache = Some(ReplayCache {
+                ranges,
+                statics,
+                regions,
+            });
+        }
+
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -197,42 +318,117 @@ impl Scene {
         for animation in &mut self.animations {
             animation.sprite_index = usize::MAX;
         }
-        let mut next = 0;
-        for moved in moves {
-            debug_assert!(moved.region.ops.start >= next);
-            self.push_operations(next..moved.region.ops.start);
-            next = moved.region.ops.end;
-            for index in moved.region.store.clone() {
-                let primitive = match &self.region_operations[index] {
-                    PaintOperation::Primitive(primitive)
-                        if primitive.shows_moved(moved.delta, &moved.clip) =>
-                    {
-                        let mut primitive = primitive.clone();
-                        primitive.translate(moved.delta);
-                        primitive.clip(&moved.clip);
-                        primitive
-                    }
-                    _ => continue,
-                };
-                let order = primitive.order();
-                self.push_primitive(primitive, order);
-            }
-        }
-        self.push_operations(next..self.paint_operations.len());
-        self.finish();
-    }
 
-    /// Shows the primitives painted in `range` where they were painted.
-    fn push_operations(&mut self, range: Range<usize>) {
-        for index in range {
-            let primitive = match &self.paint_operations[index] {
-                PaintOperation::Primitive(primitive) if !primitive.clipped_bounds().is_empty() => {
-                    primitive.clone()
+        let cache = self.replay_cache.as_ref().expect("replay cache built");
+
+        macro_rules! replay_copy {
+            ($field:ident) => {
+                self.$field.extend_from_slice(&cache.statics[0].$field);
+                for (i, (region, moved)) in cache.regions.iter().zip(moves).enumerate() {
+                    let delta = moved.delta;
+                    let clip = &moved.clip.bounds;
+                    for item in &region.$field {
+                        let mut bounds = item.bounds;
+                        let mut mask = item.content_mask.bounds;
+                        bounds.origin = bounds.origin + delta;
+                        mask.origin = mask.origin + delta;
+                        let clipped_mask = mask.intersect(clip);
+                        if !bounds.intersect(&clipped_mask).is_empty() {
+                            let mut moved_item = *item;
+                            moved_item.bounds = bounds;
+                            moved_item.content_mask.bounds = clipped_mask;
+                            self.$field.push(moved_item);
+                        }
+                    }
+                    self.$field.extend_from_slice(&cache.statics[i + 1].$field);
                 }
-                _ => continue,
             };
-            let order = primitive.order();
-            self.push_primitive(primitive, order);
+        }
+
+        // Shadows also translate `shape_bounds`.
+        self.shadows.extend_from_slice(&cache.statics[0].shadows);
+        for (i, (region, moved)) in cache.regions.iter().zip(moves).enumerate() {
+            let delta = moved.delta;
+            let clip = &moved.clip.bounds;
+            for item in &region.shadows {
+                let mut bounds = item.bounds;
+                let mut mask = item.content_mask.bounds;
+                bounds.origin = bounds.origin + delta;
+                mask.origin = mask.origin + delta;
+                let clipped_mask = mask.intersect(clip);
+                if !bounds.intersect(&clipped_mask).is_empty() {
+                    let mut moved_item = *item;
+                    moved_item.bounds = bounds;
+                    moved_item.shape_bounds.origin = moved_item.shape_bounds.origin + delta;
+                    moved_item.content_mask.bounds = clipped_mask;
+                    self.shadows.push(moved_item);
+                }
+            }
+            self.shadows
+                .extend_from_slice(&cache.statics[i + 1].shadows);
+        }
+
+        replay_copy!(quads);
+        replay_copy!(underlines);
+        replay_copy!(monochrome_sprites);
+        replay_copy!(subpixel_sprites);
+        replay_copy!(polychrome_sprites);
+        replay_copy!(backdrop_blurs);
+
+        // Paths are never movable, so only static segments carry them.
+        for seg in &cache.statics {
+            self.paths.extend(seg.paths.iter().cloned());
+        }
+
+        // Surfaces are Clone (not Copy).
+        self.surfaces.extend(cache.statics[0].surfaces.iter().cloned());
+        for (i, (region, moved)) in cache.regions.iter().zip(moves).enumerate() {
+            let delta = moved.delta;
+            let clip = &moved.clip.bounds;
+            for item in &region.surfaces {
+                let mut bounds = item.bounds;
+                let mut mask = item.content_mask.bounds;
+                bounds.origin = bounds.origin + delta;
+                mask.origin = mask.origin + delta;
+                let clipped_mask = mask.intersect(clip);
+                if !bounds.intersect(&clipped_mask).is_empty() {
+                    let mut moved_item = item.clone();
+                    moved_item.bounds = bounds;
+                    moved_item.content_mask.bounds = clipped_mask;
+                    self.surfaces.push(moved_item);
+                }
+            }
+            self.surfaces
+                .extend(cache.statics[i + 1].surfaces.iter().cloned());
+        }
+
+        // Each region's orders lie strictly between the static segments around it,
+        // so concatenating pre-sorted segments preserves global `(order, texture_id)` order.
+        debug_assert!(self.shadows.is_sorted_by_key(|s| s.order));
+        debug_assert!(self.quads.is_sorted_by_key(|q| q.order));
+        debug_assert!(self.paths.is_sorted_by_key(|p| p.order));
+        debug_assert!(self.underlines.is_sorted_by_key(|u| u.order));
+        debug_assert!(
+            self.monochrome_sprites
+                .is_sorted_by_key(|s| (s.order, s.tile.texture_id.index))
+        );
+        debug_assert!(
+            self.subpixel_sprites
+                .is_sorted_by_key(|s| (s.order, s.tile.texture_id.index))
+        );
+        debug_assert!(
+            self.polychrome_sprites
+                .is_sorted_by_key(|s| (s.order, s.tile.texture_id.index))
+        );
+        debug_assert!(self.surfaces.is_sorted_by_key(|s| s.order));
+        debug_assert!(self.backdrop_blurs.is_sorted_by_key(|b| b.order));
+
+        if !self.animations.is_empty() {
+            for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.sprite_index = index;
+                }
+            }
         }
     }
 
@@ -523,7 +719,7 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
-        let keys = &mut Vec::new();
+        let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
@@ -772,21 +968,6 @@ impl Primitive {
             .intersect(&self.content_mask().bounds)
     }
 
-    fn order(&self) -> DrawOrder {
-        match self {
-            Primitive::Shadow(shadow) => shadow.order,
-            Primitive::Quad(quad) => quad.order,
-            Primitive::Path(path) => path.order,
-            Primitive::Underline(underline) => underline.order,
-            Primitive::MonochromeSprite(sprite) => sprite.order,
-            Primitive::SubpixelSprite(sprite) => sprite.order,
-            Primitive::PolychromeSprite(sprite) => sprite.order,
-            Primitive::Surface(surface) => surface.order,
-            Primitive::BackdropBlur(blur) => blur.order,
-            Primitive::NativeView(view) => view.order,
-        }
-    }
-
     fn set_order(&mut self, order: DrawOrder) {
         match self {
             Primitive::Shadow(shadow) => shadow.order = order,
@@ -802,16 +983,6 @@ impl Primitive {
         }
     }
 
-    /// Whether a [`Self::movable`] primitive shows moved by `delta` and
-    /// clipped to `clip` as well.
-    fn shows_moved(&self, delta: Point<ScaledPixels>, clip: &ContentMask<ScaledPixels>) -> bool {
-        let mut bounds = *self.bounds();
-        let mut mask = self.content_mask().bounds;
-        bounds.origin = bounds.origin + delta;
-        mask.origin = mask.origin + delta;
-        !bounds.intersect(&mask).intersect(&clip.bounds).is_empty()
-    }
-
     /// Whether moving the primitive's bounds and mask moves all of it.
     fn movable(&self) -> bool {
         match self {
@@ -823,31 +994,6 @@ impl Primitive {
                 sprite.transformation == TransformationMatrix::unit()
             }
             _ => true,
-        }
-    }
-
-    /// Moves a primitive that is [`Self::movable`].
-    fn translate(&mut self, delta: Point<ScaledPixels>) {
-        let mut shape_bounds = None;
-        let (bounds, mask) = match self {
-            Primitive::Shadow(shadow) => {
-                shape_bounds = Some(&mut shadow.shape_bounds);
-                (&mut shadow.bounds, &mut shadow.content_mask)
-            }
-            Primitive::Quad(quad) => (&mut quad.bounds, &mut quad.content_mask),
-            Primitive::Path(path) => (&mut path.bounds, &mut path.paint.content_mask),
-            Primitive::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
-            Primitive::MonochromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
-            Primitive::SubpixelSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
-            Primitive::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
-            Primitive::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
-            Primitive::BackdropBlur(blur) => (&mut blur.bounds, &mut blur.content_mask),
-            Primitive::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
-        };
-        bounds.origin = bounds.origin + delta;
-        mask.bounds.origin = mask.bounds.origin + delta;
-        if let Some(shape_bounds) = shape_bounds {
-            shape_bounds.origin = shape_bounds.origin + delta;
         }
     }
 

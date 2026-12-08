@@ -1532,6 +1532,7 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    svg_cache: FxHashMap<RenderSvgParams, Option<AtlasTile>>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -2326,15 +2327,18 @@ impl Window {
                     .log_err();
 
                 // Keep presenting briefly after high-rate input to prevent display
-                // underclocking, but subject to the same power limits as redraws.
+                // underclocking on macOS ProMotion displays, subject to the same
+                // power limits as redraws. On fixed-rate Wayland/Linux displays,
+                // re-presenting an unchanged scene wastes full GPU frames.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let present_for_high_rate_input = cfg!(target_os = "macos") && high_rate_input;
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
                     || needs_present.get()
-                    || high_rate_input;
+                    || present_for_high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
@@ -2430,7 +2434,7 @@ impl Window {
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
-                    || high_rate_input;
+                    || present_for_high_rate_input;
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -2820,6 +2824,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            svg_cache: FxHashMap::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -4356,6 +4361,7 @@ impl Window {
         let glyphs_invalidated = self.sprite_atlas.take_glyphs_invalidated();
         if glyphs_invalidated {
             self.glyph_cache.clear();
+            self.svg_cache.clear();
         }
         // The rendered frame's sprites are still in the atlas.
         let atlas_kept = !glyphs_invalidated && self.scale_factor == self.last_atlas_scale_factor;
@@ -4421,9 +4427,11 @@ impl Window {
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
+                self.svg_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
+                self.svg_cache.clear();
             }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -6086,16 +6094,22 @@ impl Window {
             }),
         };
 
-        let Some(tile) =
-            self.sprite_atlas
+        let tile = if let Some(cached) = self.svg_cache.get(&params) {
+            *cached
+        } else {
+            let tile = self
+                .sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
                     else {
                         return Ok(None);
                     };
                     Ok(Some((size, Cow::Owned(bytes))))
-                })?
-        else {
+                })?;
+            self.svg_cache.insert(params, tile);
+            tile
+        };
+        let Some(tile) = tile else {
             return Ok(());
         };
         let content_mask = self.snapped_content_mask();
@@ -6346,6 +6360,15 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_layout_ref(&style, children, cx)
+    }
+
+    pub(crate) fn request_layout_ref(
+        &mut self,
+        style: &Style,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -6356,7 +6379,7 @@ impl Window {
         let scope = self.element_id_stack.hash();
         self.layout_engine.as_mut().unwrap().request_layout(
             scope,
-            &style,
+            style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,

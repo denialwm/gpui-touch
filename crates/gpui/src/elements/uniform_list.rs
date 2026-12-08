@@ -368,7 +368,11 @@ impl Element for UniformList {
             height: longest_item_size.height * self.item_count,
         };
 
-        let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        let shared_scroll_offset = self
+            .interactivity
+            .extra()
+            .and_then(|e| e.scroll_offset.clone())
+            .unwrap();
         let item_height = longest_item_size.height;
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
@@ -677,7 +681,8 @@ impl UniformList {
 
     /// Track and render scroll state of this list with reference to the given scroll handle.
     pub fn track_scroll(mut self, handle: &UniformListScrollHandle) -> Self {
-        self.interactivity.tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone());
+        self.interactivity.extra_mut().tracked_scroll_handle =
+            Some(handle.0.borrow().base_handle.clone());
         self.scroll_handle = Some(handle.clone());
         self
     }
