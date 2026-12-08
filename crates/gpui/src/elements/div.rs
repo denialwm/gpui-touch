@@ -1976,6 +1976,14 @@ impl Div {
         self
     }
 
+    /// Moves this element's children by `handle`'s vertical offset, and records
+    /// them as a movable region so a replayed scroll frame can translate them
+    /// in lockstep without re-rendering the view; see `crate::scroll_replay`.
+    pub fn replay_offset(mut self, handle: &ScrollHandle) -> Self {
+        self.interactivity.extra_mut().replay_offset = Some(handle.0.borrow().offset.clone());
+        self
+    }
+
     /// Add a listener to be called when the children of this `Div` are prepainted.
     /// This allows you to store the [`Bounds`] of the children for later use.
     pub fn on_children_prepainted(
@@ -2305,6 +2313,11 @@ impl Element for Div {
             (Some(view), Some(offset)) => Some((view.borrow().band(bounds), offset.clone())),
             _ => None,
         };
+        let replay_offset = self
+            .interactivity
+            .extra()
+            .and_then(|e| e.replay_offset.clone())
+            .filter(|_| replay.is_none());
 
         self.interactivity.prepaint_with_style(
             global_id,
@@ -2320,8 +2333,13 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                let extra_offset = replay_offset
+                    .as_ref()
+                    .map(|offset| *offset.borrow())
+                    .unwrap_or_default();
+
                 window.with_image_cache(image_cache, |window| {
-                    window.with_element_offset(scroll_offset, |window| {
+                    window.with_element_offset(scroll_offset + extra_offset, |window| {
                         if let Some(cull) = request_layout.cull.as_mut() {
                             let children = &mut self.children;
                             let order_fn = self.prepaint_order_fn.as_deref();
@@ -2342,21 +2360,44 @@ impl Element for Div {
                                 Some((band, offset)) => window.prepaint_scroll_region(
                                     &offset,
                                     scroll_offset,
-                                    band,
+                                    Some(band),
+                                    prepaint,
+                                ),
+                                None => match replay_offset {
+                                    Some(offset_cell) => window.prepaint_scroll_region(
+                                        &offset_cell,
+                                        extra_offset,
+                                        None,
+                                        prepaint,
+                                    ),
+                                    None => prepaint(window),
+                                },
+                            }
+                        } else {
+                            let children = &mut self.children;
+                            let order_fn = self.prepaint_order_fn.as_deref();
+                            let prepaint = |window: &mut Window| {
+                                if let Some(order_fn) = order_fn {
+                                    let order = order_fn(window, cx);
+                                    for idx in order {
+                                        if let Some(child) = children.get_mut(idx) {
+                                            child.prepaint(window, cx);
+                                        }
+                                    }
+                                } else {
+                                    for child in children {
+                                        child.prepaint(window, cx);
+                                    }
+                                }
+                            };
+                            match replay_offset {
+                                Some(offset_cell) => window.prepaint_scroll_region(
+                                    &offset_cell,
+                                    extra_offset,
+                                    None,
                                     prepaint,
                                 ),
                                 None => prepaint(window),
-                            }
-                        } else if let Some(order_fn) = &self.prepaint_order_fn {
-                            let order = order_fn(window, cx);
-                            for idx in order {
-                                if let Some(child) = self.children.get_mut(idx) {
-                                    child.prepaint(window, cx);
-                                }
-                            }
-                        } else {
-                            for child in &mut self.children {
-                                child.prepaint(window, cx);
                             }
                         }
                     });
@@ -2387,11 +2428,13 @@ impl Element for Div {
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
-        let replay = self
-            .interactivity
-            .extra()
-            .and_then(|e| e.scroll_replay.as_ref().and(e.scroll_offset.clone()))
-            .filter(|_| cull.is_some_and(|cull| cull.view.is_some()));
+        let replay = self.interactivity.extra().and_then(|e| {
+            e.scroll_replay
+                .as_ref()
+                .and(e.scroll_offset.clone())
+                .filter(|_| cull.is_some_and(|cull| cull.view.is_some()))
+                .or_else(|| e.replay_offset.clone())
+        });
 
         window.with_image_cache(image_cache, |window| {
             self.interactivity.paint_with_style(
@@ -2573,6 +2616,8 @@ pub(crate) struct InteractivityExtra {
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     /// Told each offset a scroll moves to; see [`Div::replay_scroll`].
     pub(crate) scroll_replay: Option<Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App) -> bool>>,
+    /// External vertical offset applied during replay; see [`Div::replay_offset`].
+    pub(crate) replay_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) group: Option<SharedString>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
@@ -6969,6 +7014,219 @@ mod tests {
         assert!(renders.get() > before + 2);
         let row = ((140. - 40. + offset) / 50.) as usize;
         assert_eq!(*clicked.borrow(), vec![row]);
+    }
+
+    #[gpui::test]
+    fn test_replay_offset_moves_sibling_region_with_scroll(cx: &mut TestAppContext) {
+        struct ReplayedWithBar {
+            scroll_handle: ScrollHandle,
+            bar_offset: ScrollHandle,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for ReplayedWithBar {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let bar_offset = self.bar_offset.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .cull_offscreen()
+                            .replay_scroll(move |offset, _, _| {
+                                // Slide the top bar up to -60 px with scroll.
+                                let away = (-f32::from(offset.y)).clamp(0., 60.);
+                                bar_offset.set_offset(point(px(0.), px(-away)));
+                                false
+                            })
+                            .id("rows")
+                            .h(px(500.))
+                            .w(px(100.))
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .children((0..100usize).map(|index| {
+                                div()
+                                    .id(index)
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px(50.))
+                                    .bg(crate::red())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(10.))
+                            .left(px(10.))
+                            .w(px(80.))
+                            .h(px(40.))
+                            .replay_offset(&self.bar_offset)
+                            .child(
+                                div()
+                                    .occlude()
+                                    .size_full()
+                                    .backdrop_blur(px(8.))
+                                    .bg(crate::green()),
+                            ),
+                    )
+            }
+        }
+
+        let scroll_handle = ScrollHandle::new();
+        let bar_offset = ScrollHandle::new();
+        let renders = Rc::new(Cell::new(0));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let bar_offset = bar_offset.clone();
+                let renders = renders.clone();
+                move |_, _| ReplayedWithBar {
+                    scroll_handle,
+                    bar_offset,
+                    renders,
+                }
+            })
+            .into();
+
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let scroll = |cx: &mut TestAppContext, by: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(50.), px(300.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(by))),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let compare_with_redraw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                let replayed = shown_frame(window);
+                let replayed_blurs = window.rendered_frame.scene.backdrop_blurs.len();
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let drawn = shown_frame(window);
+                let drawn_blurs = window.rendered_frame.scene.backdrop_blurs.len();
+                assert_eq!(replayed, drawn);
+                assert_eq!(replayed_blurs, drawn_blurs);
+            })
+            .unwrap();
+        };
+
+        draw(cx);
+        draw(cx);
+
+        // Slide bar halfway out of view without re-rendering.
+        let before = renders.get();
+        scroll(cx, -25.);
+        assert_eq!(renders.get(), before);
+        assert_eq!(bar_offset.offset().y, px(-25.));
+        compare_with_redraw(cx);
+
+        // Slide bar completely off-screen above y = 0: blur should be clipped out.
+        let before = renders.get();
+        scroll(cx, -50.);
+        assert_eq!(renders.get(), before);
+        assert_eq!(bar_offset.offset().y, px(-60.));
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.rendered_frame.scene.backdrop_blurs.len(), 0);
+        })
+        .unwrap();
+        compare_with_redraw(cx);
+
+        // Starting from a real draw while the bar is completely off-screen,
+        // scrolling back up must slide the bar smoothly back into view without re-rendering.
+        let before = renders.get();
+        scroll(cx, 65.);
+        assert_eq!(renders.get(), before);
+        assert_eq!(bar_offset.offset().y, px(-10.));
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.rendered_frame.scene.backdrop_blurs.len(), 1);
+        })
+        .unwrap();
+        compare_with_redraw(cx);
+    }
+
+    #[gpui::test]
+    fn test_touch_down_skips_redraw_during_replay_without_touch_drag_listener(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll_handle = ScrollHandle::new();
+        let renders = Rc::new(Cell::new(0));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let render_on_scroll = Rc::new(Cell::new(false));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let renders = renders.clone();
+                let clicked = clicked.clone();
+                let render_on_scroll = render_on_scroll.clone();
+                move |_, _| ReplayedRows {
+                    scroll_handle,
+                    renders,
+                    clicked,
+                    render_on_scroll,
+                }
+            })
+            .into();
+
+        cx.update_window(window, |_, window, cx| {
+            // Establish touch modality before testing repeated touches during scroll replay.
+            window.dispatch_event(
+                TouchEvent {
+                    id: TouchId(0),
+                    phase: crate::TouchPhase::Cancelled,
+                    position: point(px(50.), px(300.)),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let before = renders.get();
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(50.), px(300.)),
+                    delta: crate::ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            assert!(window.scroll_replayed);
+
+            // Finger-down when no TouchDragEvent listener exists must not force
+            // a synchronous full draw of the replayed frame.
+            window.dispatch_event(
+                TouchEvent {
+                    id: TouchId(1),
+                    phase: crate::TouchPhase::Started,
+                    position: point(px(50.), px(300.)),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(window.scroll_replayed);
+        })
+        .unwrap();
+        assert_eq!(renders.get(), before);
     }
 
     #[test]

@@ -733,6 +733,17 @@ impl WaylandWindowState {
             WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
         }
     }
+
+    fn retry_interval(&self) -> Option<std::time::Duration> {
+        self.display
+            .as_ref()
+            .and_then(|(_, display)| display.refresh_interval)
+            .or_else(|| {
+                self.client
+                    .sole_output()
+                    .and_then(|(_, display)| display.refresh_interval)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1042,8 +1053,9 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
+            let interval = state.retry_interval();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, interval);
             return;
         }
 
@@ -1051,8 +1063,9 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
+            let interval = state.retry_interval();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, interval);
             return;
         }
 

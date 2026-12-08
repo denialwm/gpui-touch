@@ -26,7 +26,7 @@ const MARGIN: f32 = 0.1;
 
 /// The same for a view that replays its scrolls, which shows that margin
 /// moved for as long as it covers the view.
-const REPLAY_MARGIN: f32 = 0.6;
+const REPLAY_MARGIN: f32 = 1.0;
 
 /// The key of the view's own children's paths.
 pub(crate) const ROOT_KEY: u64 = 0x6a09_e667_f3bc_c908;

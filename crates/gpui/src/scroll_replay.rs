@@ -24,6 +24,10 @@ use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 /// How long after the last moved frame the window draws one for real.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// Half-height of the unclipped vertical mask used for non-culled replay
+/// regions (such as [`crate::Div::replay_offset`]).
+const UNBOUNDED_VERTICAL_EXTENT: Pixels = Pixels(16_384.);
+
 /// A scroll view's content, as a frame recorded it.
 pub(crate) struct ScrollRegion {
     /// The view's scroll offset.
@@ -36,8 +40,9 @@ pub(crate) struct ScrollRegion {
     shown: Pixels,
     /// The scroll view's own clip.
     clip: ContentMask<Pixels>,
-    /// From where to where, in the window, the content is painted all.
-    band: (Pixels, Pixels),
+    /// From where to where, in the window, the content is painted all;
+    /// `None` when the region is not culled and can move to any vertical offset.
+    band: Option<(Pixels, Pixels)>,
     /// The hitboxes its content inserted, clipped, in the frame's hitboxes.
     hitboxes: Range<usize>,
     /// The same, unclipped, in the frame's region hitboxes.
@@ -56,8 +61,13 @@ impl ScrollRegion {
         }
         let delta = Pixels(f32::from(offset.y - self.painted.y) * scale_factor).round();
         let delta = Pixels(f32::from(delta) / scale_factor);
-        let view = self.clip.bounds;
-        (view.top() - delta >= self.band.0 && view.bottom() - delta <= self.band.1).then_some(delta)
+        if let Some((top, bottom)) = self.band {
+            let view = self.clip.bounds;
+            if view.top() - delta < top || view.bottom() - delta > bottom {
+                return None;
+            }
+        }
+        Some(delta)
     }
 
     fn replayable(&self) -> bool {
@@ -70,12 +80,12 @@ pub(crate) type RegionHitbox = (Bounds<Pixels>, ContentMask<Pixels>);
 
 impl Window {
     /// Prepaints a replaying scroll view's children in `f`, scrolled to
-    /// `offset`, as a region painted all within `band`.
+    /// `offset`, as a region painted all within `band` (or unculled when `None`).
     pub(crate) fn prepaint_scroll_region<R>(
         &mut self,
         offset: &Rc<RefCell<Point<Pixels>>>,
         painted: Point<Pixels>,
-        band: (Pixels, Pixels),
+        band: Option<(Pixels, Pixels)>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         if self.recording_region.is_some() {
@@ -98,7 +108,7 @@ impl Window {
             movable: true,
         });
         self.recording_region = Some(index);
-        let result = self.with_replaced_content_mask(band_mask(clip, band), f);
+        let result = self.with_replaced_content_mask(region_mask(clip, band), f);
         self.recording_region = None;
         let region = &mut self.next_frame.scroll_regions[index];
         region.hitboxes.end = self.next_frame.hitboxes.len();
@@ -129,7 +139,7 @@ impl Window {
         self.next_frame
             .scene
             .begin_region(clip.scale(self.scale_factor()));
-        self.with_replaced_content_mask(band_mask(clip, band), f);
+        self.with_replaced_content_mask(region_mask(clip, band), f);
         self.next_frame.scroll_regions[index].scene = self.next_frame.scene.end_region();
     }
 
@@ -285,8 +295,15 @@ fn moved(bounds: Bounds<Pixels>, delta: Pixels) -> Bounds<Pixels> {
     )
 }
 
-/// The view's clip, stretched over the band.
-fn band_mask(clip: ContentMask<Pixels>, (top, bottom): (Pixels, Pixels)) -> ContentMask<Pixels> {
+/// The view's clip, stretched over `band` (or wide vertically when unculled).
+fn region_mask(
+    clip: ContentMask<Pixels>,
+    band: Option<(Pixels, Pixels)>,
+) -> ContentMask<Pixels> {
+    let (top, bottom) = band.unwrap_or((
+        clip.bounds.top() - UNBOUNDED_VERTICAL_EXTENT,
+        clip.bounds.bottom() + UNBOUNDED_VERTICAL_EXTENT,
+    ));
     ContentMask {
         bounds: Bounds::from_corners(
             Point::new(clip.bounds.left(), top),

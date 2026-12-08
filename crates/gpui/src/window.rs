@@ -1056,6 +1056,8 @@ pub(crate) struct Frame {
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    /// Indices into `mouse_listeners` that handle [`TouchDragEvent`].
+    pub(crate) touch_drag_listeners: Vec<usize>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
@@ -1117,6 +1119,7 @@ impl Frame {
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
+            touch_drag_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
@@ -1147,6 +1150,7 @@ impl Frame {
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
+        self.touch_drag_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
         self.input_handlers.clear();
@@ -5079,6 +5083,18 @@ impl Window {
                 .iter_mut()
                 .map(|handler| handler.take()),
         );
+        if !self.rendered_frame.touch_drag_listeners.is_empty() {
+            let base = self.next_frame.mouse_listeners.len();
+            let start = range.start.mouse_listeners_index;
+            let end = range.end.mouse_listeners_index;
+            for &idx in &self.rendered_frame.touch_drag_listeners {
+                if idx >= start && idx < end {
+                    self.next_frame
+                        .touch_drag_listeners
+                        .push(base + (idx - start));
+                }
+            }
+        }
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
@@ -6715,6 +6731,11 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        if TypeId::of::<Event>() == TypeId::of::<crate::TouchDragEvent>() {
+            self.next_frame
+                .touch_drag_listeners
+                .push(self.next_frame.mouse_listeners.len());
+        }
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
@@ -7155,7 +7176,9 @@ impl Window {
                 cx.propagate_event = true;
                 self.default_prevented = false;
                 let started = touch_drag.phase == crate::TouchPhase::Started;
-                self.dispatch_mouse_event(&touch_drag, cx);
+                if !self.rendered_frame.touch_drag_listeners.is_empty() {
+                    self.dispatch_mouse_event(&touch_drag, cx);
+                }
                 if started {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
