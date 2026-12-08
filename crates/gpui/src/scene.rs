@@ -52,9 +52,9 @@ struct Layer {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
-    primitive_bounds: BoundsTree<ScaledPixels>,
+    primitive_bounds: BoundsTree,
     /// The drawing order among what the region being painted holds.
-    region_bounds: BoundsTree<ScaledPixels>,
+    region_bounds: BoundsTree,
     /// The highest drawing order given so far.
     max_order: DrawOrder,
     /// What is added to the drawing order of what is painted after a

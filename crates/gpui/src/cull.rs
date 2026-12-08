@@ -17,7 +17,7 @@
 //! is not drawn does: animations keyed on ids restart when it comes back.
 
 use crate::{Bounds, Edges, Pixels, Point, point, px};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{cell::RefCell, rc::Rc};
 
 /// How much of the view's height is kept laid out above and below it, for
