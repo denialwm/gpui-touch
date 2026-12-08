@@ -105,7 +105,7 @@ struct SurfaceParams {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct GammaParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
@@ -131,7 +131,7 @@ struct WgpuPipelines {
     simple_quads: wgpu::RenderPipeline,
     solid_rounded_noborder_quads: wgpu::RenderPipeline,
     solid_rounded_quads: wgpu::RenderPipeline,
-    opaque_quads: wgpu::RenderPipeline,
+    opaque_quads: Option<wgpu::RenderPipeline>,
     shadows: wgpu::RenderPipeline,
     drop_shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
@@ -141,30 +141,25 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
-    premultiplied_alpha: bool,
 }
 
-/// One frame allocation of instance data, ready to bind.
+/// One frame allocation of instance data within the shared instance buffer/texture.
+#[derive(Clone, Copy, Default)]
 struct InstanceBinding {
-    bind_group: wgpu::BindGroup,
-    /// Index of the allocation's first instance within the bound data. Always
-    /// zero on the storage-buffer path, where the binding offset already
-    /// positions the array; on the texture path the shader indexes the
-    /// shared instance texture absolutely, so draws must offset their
-    /// instance (or vertex) ranges by this value.
+    /// Index of the allocation's first instance within the bound instance
+    /// storage buffer or texture.
     first_instance: u32,
 }
 
+#[derive(Clone, Copy, Default)]
 struct PathTileBinding {
     tiles: InstanceBinding,
     paint_base: u32,
     curve_base: u32,
 }
 
-/// Where one array of instance data was written this frame.
+/// Where one array of instance data was written this frame (texture transport).
 struct InstanceAllocation {
-    offset: u64,
-    size: u64,
     first_instance: u32,
 }
 
@@ -190,22 +185,59 @@ struct WgpuBindGroupLayouts {
 pub type GpuContext = Rc<RefCell<Option<WgpuContext>>>;
 
 enum InstanceData {
-    Storage(wgpu::Buffer),
+    Storage {
+        buffer: wgpu::Buffer,
+        instances_bind_group: wgpu::BindGroup,
+        path_tiles_bind_group: wgpu::BindGroup,
+    },
     // Used when storage buffers are unavailable. A uint texture keeps the records available to
     // both shader stages while preserving integer and floating-point bit patterns exactly.
     Texture {
         texture: wgpu::Texture,
+        #[allow(dead_code)]
         view: wgpu::TextureView,
         width: u32,
         height: u32,
+        instances_bind_group: wgpu::BindGroup,
+        path_tiles_bind_group: wgpu::BindGroup,
     },
+}
+
+impl InstanceData {
+    fn instances_bind_group(&self) -> &wgpu::BindGroup {
+        match self {
+            Self::Storage {
+                instances_bind_group,
+                ..
+            }
+            | Self::Texture {
+                instances_bind_group,
+                ..
+            } => instances_bind_group,
+        }
+    }
+
+    fn path_tiles_bind_group(&self) -> &wgpu::BindGroup {
+        match self {
+            Self::Storage {
+                path_tiles_bind_group,
+                ..
+            }
+            | Self::Texture {
+                path_tiles_bind_group,
+                ..
+            } => path_tiles_bind_group,
+        }
+    }
 }
 
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    pipelines: WgpuPipelines,
+    pipelines_with_depth: Option<WgpuPipelines>,
+    pipelines_no_depth: Option<WgpuPipelines>,
+    alpha_mode: wgpu::CompositeAlphaMode,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
@@ -238,9 +270,13 @@ struct WgpuRendererCore {
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
     overlay_color: Option<DepthTexture>,
-    overlay_depth: Option<DepthTexture>,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    /// Reused CPU staging buffer for coalescing all instance arrays into a
+    /// single `queue.write_buffer` upload on the storage-buffer path.
+    instance_staging: Vec<u8>,
+    /// Last `GammaParams` uploaded to `globals_buffer` so unchanged frames skip the write.
+    last_gamma_params: Option<GammaParams>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -690,8 +726,53 @@ impl WgpuRendererCore {
         }
     }
 
+    fn create_instance_storage(
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        capacity: u64,
+    ) -> InstanceData {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instance_buffer"),
+            size: capacity,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instances_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("instances_bind_group"),
+            layout: &layouts.instances,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        let path_tiles_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("path_tiles_bind_group"),
+            layout: &layouts.path_tiles,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buffer.as_entire_binding(),
+                },
+            ],
+        });
+        InstanceData::Storage {
+            buffer,
+            instances_bind_group,
+            path_tiles_bind_group,
+        }
+    }
+
     fn create_instance_texture(
         device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
         requested_capacity: u64,
         max_texture_dimension: u32,
     ) -> (InstanceData, u64) {
@@ -717,6 +798,22 @@ impl WgpuRendererCore {
             texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let instances_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("instances_texture_bind_group"),
+            layout: &layouts.instances,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        let path_tiles_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("path_tiles_texture_bind_group"),
+            layout: &layouts.path_tiles,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
         let capacity = u64::from(width) * u64::from(height) * INSTANCE_TEXTURE_TEXEL_SIZE;
         (
             InstanceData::Texture {
@@ -724,6 +821,8 @@ impl WgpuRendererCore {
                 view,
                 width,
                 height,
+                instances_bind_group,
+                path_tiles_bind_group,
             },
             capacity,
         )
@@ -736,6 +835,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
+        with_depth: bool,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -838,7 +938,7 @@ impl WgpuRendererCore {
                     unclipped_depth: false,
                     conservative: false,
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
+                depth_stencil: with_depth.then_some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(depth_write_enabled),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
@@ -903,22 +1003,24 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
-        let opaque_quads = create_pipeline(
-            "opaque_quads",
-            "vs_opaque_quad",
-            "fs_opaque_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-            &shader_module,
-        );
+        let opaque_quads = with_depth.then(|| {
+            create_pipeline(
+                "opaque_quads",
+                "vs_opaque_quad",
+                "fs_opaque_quad",
+                &layouts.globals,
+                &layouts.instances,
+                None,
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                true,
+                &shader_module,
+            )
+        });
 
         let shadows = create_pipeline(
             "shadows",
@@ -1059,7 +1161,6 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
-            premultiplied_alpha,
         }
     }
 }
@@ -1270,14 +1371,6 @@ impl WgpuRendererCore {
             context.supports_dual_source_blending() && !uses_texture_instance_data;
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
-            alpha_mode,
-            dual_source_blending,
-            uses_texture_instance_data,
-        );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1306,8 +1399,12 @@ impl WgpuRendererCore {
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
             let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
-            let (instance_data, capacity) =
-                Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
+            let (instance_data, capacity) = Self::create_instance_texture(
+                &device,
+                &bind_group_layouts,
+                initial_capacity,
+                max_texture_dimension,
+            );
             (
                 instance_data,
                 capacity,
@@ -1321,14 +1418,10 @@ impl WgpuRendererCore {
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
             let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instance_buffer"),
-                size: initial_capacity,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let instance_data =
+                Self::create_instance_storage(&device, &bind_group_layouts, initial_capacity);
             (
-                InstanceData::Storage(buffer),
+                instance_data,
                 initial_capacity,
                 max_buffer_size,
                 device.limits().min_storage_buffer_offset_alignment as u64,
@@ -1384,7 +1477,9 @@ impl WgpuRendererCore {
             resources: WgpuResources {
                 device,
                 queue,
-                pipelines,
+                pipelines_with_depth: None,
+                pipelines_no_depth: None,
+                alpha_mode,
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
@@ -1408,14 +1503,43 @@ impl WgpuRendererCore {
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             overlay_color: None,
-            overlay_depth: None,
             target_format,
             max_texture_size,
+            instance_staging: Vec::new(),
+            last_gamma_params: None,
         }
     }
 
     fn resources(&self) -> &WgpuResources {
         &self.resources
+    }
+
+    fn ensure_pipelines(&mut self, with_depth: bool) {
+        let slot = if with_depth {
+            &mut self.resources.pipelines_with_depth
+        } else {
+            &mut self.resources.pipelines_no_depth
+        };
+        if slot.is_none() {
+            *slot = Some(Self::create_pipelines(
+                &self.resources.device,
+                &self.resources.bind_group_layouts,
+                self.target_format,
+                self.resources.alpha_mode,
+                self.dual_source_blending,
+                self.uses_texture_instance_data,
+                with_depth,
+            ));
+        }
+    }
+
+    fn pipelines(&self, with_depth: bool) -> &WgpuPipelines {
+        let slot = if with_depth {
+            &self.resources.pipelines_with_depth
+        } else {
+            &self.resources.pipelines_no_depth
+        };
+        slot.as_ref().expect("pipelines ensured before use")
     }
 
     fn rebuild_pipelines(
@@ -1428,14 +1552,9 @@ impl WgpuRendererCore {
             self.resources.backdrop_blurs = None;
             self.overlay_color = None;
         }
-        self.resources.pipelines = Self::create_pipelines(
-            &self.resources.device,
-            &self.resources.bind_group_layouts,
-            surface_format,
-            alpha_mode,
-            self.dual_source_blending,
-            self.uses_texture_instance_data,
-        );
+        self.resources.alpha_mode = alpha_mode;
+        self.resources.pipelines_with_depth = None;
+        self.resources.pipelines_no_depth = None;
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1473,11 +1592,14 @@ impl WgpuRendererCore {
             is_bgr: self.is_bgr as u32,
             _pad: 0,
         };
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            self.gamma_offset,
-            bytemuck::bytes_of(&gamma_params),
-        );
+        if self.last_gamma_params != Some(gamma_params) {
+            self.resources.queue.write_buffer(
+                &self.resources.globals_buffer,
+                self.gamma_offset,
+                bytemuck::bytes_of(&gamma_params),
+            );
+            self.last_gamma_params = Some(gamma_params);
+        }
 
         self.record_frame(scene, target_view, readable, size, clear_color, queries)
             .inspect_err(|_| {
@@ -1518,24 +1640,94 @@ impl WgpuRendererCore {
         });
         let readable =
             readable.filter(|_| has_visible_blur && !self.uses_texture_instance_data);
+        let batches: SmallVec<[PrimitiveBatch; 32]> = scene.batches().collect();
+
+        // If the first primitive in the scene is a full-viewport, solid,
+        // unrounded, unbordered quad painted over a transparent clear, fold it
+        // into the render pass clear color to avoid blending a full-screen quad
+        // across every pixel.
+        let (effective_clear_color, folded_bg_quad) = if clear_color == wgpu::Color::TRANSPARENT
+            && let Some(PrimitiveBatch::Quads(range)) = batches.first()
+            && range.start == 0
+            && !range.is_empty()
+            && let Some(quad) = scene.quads.first()
+            && let Some(solid) = quad.background.as_solid()
+            && quad.corner_radii.top_left.0 == 0.0
+            && quad.corner_radii.top_right.0 == 0.0
+            && quad.corner_radii.bottom_right.0 == 0.0
+            && quad.corner_radii.bottom_left.0 == 0.0
+            && quad.border_widths.top.0 == 0.0
+            && quad.border_widths.right.0 == 0.0
+            && quad.border_widths.bottom.0 == 0.0
+            && quad.border_widths.left.0 == 0.0
+        {
+            let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
+            let covers_viewport = clipped.origin.x.0 <= 0.0
+                && clipped.origin.y.0 <= 0.0
+                && clipped.right().0 >= size.width.0 as f32
+                && clipped.bottom().0 >= size.height.0 as f32;
+            if covers_viewport {
+                let rgba = solid.to_rgb();
+                let a = rgba.a.clamp(0.0, 1.0);
+                (
+                    wgpu::Color {
+                        r: (rgba.r * a) as f64,
+                        g: (rgba.g * a) as f64,
+                        b: (rgba.b * a) as f64,
+                        a: a as f64,
+                    },
+                    true,
+                )
+            } else {
+                (clear_color, false)
+            }
+        } else {
+            (clear_color, false)
+        };
+
+        // A blur must sample the scene in paint order and cannot see
+        // later opaque quads before their turn. When there are no opaque
+        // unrounded quads to prepass, skip the depth attachment entirely.
+        let opaque_quad_slice = if folded_bg_quad {
+            &scene.quads[1..]
+        } else {
+            &scene.quads[..]
+        };
+        let has_opaque_quad = readable.is_none()
+            && opaque_quad_slice.iter().any(|q| {
+                q.background.as_solid().is_some_and(|c| c.a >= 1.0)
+                    && q.corner_radii.top_left.0 == 0.0
+                    && q.corner_radii.top_right.0 == 0.0
+                    && q.corner_radii.bottom_right.0 == 0.0
+                    && q.corner_radii.bottom_left.0 == 0.0
+                    && q.border_widths.top.0 == 0.0
+                    && q.border_widths.right.0 == 0.0
+                    && q.border_widths.bottom.0 == 0.0
+                    && q.border_widths.left.0 == 0.0
+            });
+
         let depth_scale = quad_depth_scale(scene.quads.len());
+        let premultiplied_alpha =
+            self.resources().alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
             quad_count: scene.quads.len() as u32,
-            premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            disable_opaque_prepass: readable.is_some() as u32,
+            premultiplied_alpha: premultiplied_alpha as u32,
+            disable_opaque_prepass: (!has_opaque_quad) as u32,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
             0,
             bytemuck::bytes_of(&globals),
         );
-        self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
-        let batches: SmallVec<[PrimitiveBatch; 32]> = scene.batches().collect();
+        self.prepare_texture_bind_groups(&batches);
+        self.ensure_pipelines(has_opaque_quad);
+        if has_opaque_quad {
+            self.ensure_depth_texture(size);
+        }
         let scoped_overlay = readable.and_then(|frame| {
             if !frame.usage().contains(wgpu::TextureUsages::COPY_DST) {
                 return None;
@@ -1562,21 +1754,19 @@ impl WgpuRendererCore {
                 .begin_frame(&resources.device, scene.backdrop_blurs.len());
         }
 
-        let depth_view = &self
-            .depth_texture
-            .as_ref()
-            .context("depth texture missing")?
-            .view;
+        let depth_view = has_opaque_quad.then(|| {
+            &self
+                .depth_texture
+                .as_ref()
+                .expect("depth texture prepared when has_opaque_quad")
+                .view
+        });
         let overlay_target = scoped_overlay.map(|(bi, rw, rh)| {
             let color = self
                 .overlay_color
                 .as_ref()
                 .expect("overlay color texture prepared");
-            let depth = self
-                .overlay_depth
-                .as_ref()
-                .expect("overlay depth texture prepared");
-            (bi, rw, rh, &color.texture, &color.view, &depth.view)
+            (bi, rw, rh, &color.texture, &color.view)
         });
         // Quads are written first, so their instance indices are their
         // indices in `scene.quads` on both transports, which the quad depths
@@ -1585,6 +1775,12 @@ impl WgpuRendererCore {
 
         let globals_bind_group = self.resources().globals_bind_group.clone();
         let overlay_globals_bind_group = self.resources().overlay_globals_bind_group.clone();
+        let instances_bind_group = self.resources().instance_data.instances_bind_group().clone();
+        let path_tiles_bind_group = self
+            .resources()
+            .instance_data
+            .path_tiles_bind_group()
+            .clone();
         let mut encoder =
             self.resources()
                 .device
@@ -1603,18 +1799,20 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: wgpu::LoadOp::Clear(effective_clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
                 })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
+                depth_stencil_attachment: depth_view.map(|view| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
                 }),
                 ..Default::default()
             });
@@ -1622,56 +1820,65 @@ impl WgpuRendererCore {
                 queries.pass_began(&mut pass);
             }
             pass.set_bind_group(0, &globals_bind_group, &[]);
+            pass.set_bind_group(1, &instances_bind_group, &[]);
 
-            // A blur must sample the scene in paint order and cannot see
-            // later opaque quads before their turn.
-            let has_opaque_quad = readable.is_none()
-                && scene.quads.iter().any(|q| {
-                    q.background.as_solid().is_some_and(|c| c.a >= 1.0)
-                        && q.corner_radii.top_left.0 == 0.0
-                        && q.corner_radii.top_right.0 == 0.0
-                        && q.corner_radii.bottom_right.0 == 0.0
-                        && q.corner_radii.bottom_left.0 == 0.0
-                        && q.border_widths.top.0 == 0.0
-                        && q.border_widths.right.0 == 0.0
-                        && q.border_widths.bottom.0 == 0.0
-                        && q.border_widths.left.0 == 0.0
-                });
             if has_opaque_quad {
+                // `vs_opaque_quad` reverses instance order (`quad_count - 1 - instance_id`),
+                // so dropping the last instance skips quad 0 when folded into clear.
+                let opaque_count = scene.quads.len() - usize::from(folded_bg_quad);
+                let opaque_pipeline = self
+                    .pipelines(true)
+                    .opaque_quads
+                    .as_ref()
+                    .expect("opaque_quads pipeline exists with depth");
                 self.draw_instances(
                     &instance_bindings.quads,
-                    &self.resources().pipelines.opaque_quads,
-                    instance_range(0..scene.quads.len()),
+                    opaque_pipeline,
+                    instance_range(0..opaque_count),
                     &mut pass,
                 );
             }
 
             let mut viewport_width = size.width.0 as f32;
             let mut viewport_height = size.height.0 as f32;
+            let mut depth_range: Option<(f32, f32)> = None;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for (batch_index, batch) in batches.into_iter().enumerate() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
-                };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
-                    viewport_width,
-                    viewport_height,
-                    minimum_depth,
-                    maximum_depth,
-                );
+                // Without an opaque prepass, there is no depth attachment so the default viewport
+                // suffices without per-batch `set_viewport` calls.
+                if has_opaque_quad {
+                    let wanted_depth = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                        (0.0, 1.0)
+                    } else {
+                        let depth = quad_depth(quad_cursor, depth_scale);
+                        (depth, depth)
+                    };
+                    if depth_range != Some(wanted_depth) {
+                        pass.set_viewport(
+                            0.0,
+                            0.0,
+                            viewport_width,
+                            viewport_height,
+                            wanted_depth.0,
+                            wanted_depth.1,
+                        );
+                        depth_range = Some(wanted_depth);
+                    }
+                }
 
                 match batch {
-                    PrimitiveBatch::Quads(range) => {
+                    PrimitiveBatch::Quads(mut range) => {
                         quad_cursor += range.len() as u32;
-                        let pipelines = &self.resources().pipelines;
+                        if folded_bg_quad && batch_index == 0 {
+                            range.start += 1;
+                        }
+                        if range.is_empty() {
+                            continue;
+                        }
+                        let pipelines = self.pipelines(has_opaque_quad);
                         let quad_tier = |q: &gpui::Quad| -> u8 {
                             if q.background.as_solid().is_some() {
                                 let unrounded = q.corner_radii.top_left.0 == 0.0
@@ -1720,9 +1927,14 @@ impl WgpuRendererCore {
                         }
                     }
                     PrimitiveBatch::Shadows(range) => {
-                        let pipelines = &self.resources().pipelines;
-                        let is_drop =
-                            |s: &gpui::Shadow| !s.inset.as_bool() && s.blur_radius.0 > 0.0;
+                        let pipelines = self.pipelines(has_opaque_quad);
+                        let is_drop = |s: &gpui::Shadow| {
+                            !s.inset.as_bool()
+                                && s.blur_radius.0 > 0.0
+                                && s.shape_corner_radii.top_left == s.shape_corner_radii.top_right
+                                && s.shape_corner_radii.top_left == s.shape_corner_radii.bottom_right
+                                && s.shape_corner_radii.top_left == s.shape_corner_radii.bottom_left
+                        };
                         let mut run_start = range.start;
                         while run_start < range.end {
                             let drop = is_drop(&scene.shadows[run_start]);
@@ -1752,16 +1964,18 @@ impl WgpuRendererCore {
                             .iter()
                             .map(PaintedPath::tile_count)
                             .sum::<usize>();
+                        pass.set_bind_group(1, &path_tiles_bind_group, &[]);
                         self.draw_instances(
                             &instance_bindings.path_tiles.tiles,
-                            &self.resources().pipelines.path_tiles,
+                            &self.pipelines(has_opaque_quad).path_tiles,
                             instance_range(tiles_start..path_tile_cursor),
                             &mut pass,
-                        )
+                        );
+                        pass.set_bind_group(1, &instances_bind_group, &[]);
                     }
                     PrimitiveBatch::Underlines(range) => self.draw_instances(
                         &instance_bindings.underlines,
-                        &self.resources().pipelines.underlines,
+                        &self.pipelines(has_opaque_quad).underlines,
                         instance_range(range),
                         &mut pass,
                     ),
@@ -1769,21 +1983,20 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.monochrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.mono_sprites,
+                            &self.pipelines(has_opaque_quad).mono_sprites,
                             instance_range(range),
                             &mut pass,
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let resources = self.resources();
+                        let pipelines = self.pipelines(has_opaque_quad);
                         self.draw_sprites(
                             &instance_bindings.subpixel_sprites,
                             texture_id,
-                            resources
-                                .pipelines
+                            pipelines
                                 .subpixel_sprites
                                 .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
+                                .unwrap_or(&pipelines.mono_sprites),
                             instance_range(range),
                             &mut pass,
                         )?;
@@ -1792,7 +2005,7 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.poly_sprites,
+                            &self.pipelines(has_opaque_quad).poly_sprites,
                             instance_range(range),
                             &mut pass,
                         )?;
@@ -1804,7 +2017,7 @@ impl WgpuRendererCore {
                         let Some(frame) = readable else {
                             continue;
                         };
-                        if let Some((target_bi, rw, rh, o_tex, o_view, o_depth)) = overlay_target
+                        if let Some((target_bi, rw, rh, o_tex, o_view)) = overlay_target
                             && batch_index == target_bi
                         {
                             let group = &scene.backdrop_blurs[range];
@@ -1814,18 +2027,17 @@ impl WgpuRendererCore {
                                 .backdrop_blurs
                                 .as_mut()
                                 .context("backdrop blurs were not prepared")?;
-                            let blurred = backdrop_blurs.blur(
+                            let (blurred, frame_copy) = backdrop_blurs.blur(
                                 &resources.device,
                                 &mut encoder,
                                 frame,
+                                frame_view,
                                 group,
                                 [rw as f32, rh as f32],
+                                Some([rw as f32, rh as f32]),
                             );
-                            let frame_copy = backdrop_blurs.prepare_copy(
-                                &resources.device,
-                                frame,
-                                [rw as f32, rh as f32],
-                            );
+                            let frame_copy =
+                                frame_copy.expect("copy_viewport was Some");
                             pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("overlay_pass"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1842,23 +2054,16 @@ impl WgpuRendererCore {
                                     },
                                     depth_slice: None,
                                 })],
-                                depth_stencil_attachment: Some(
-                                    wgpu::RenderPassDepthStencilAttachment {
-                                        view: o_depth,
-                                        depth_ops: Some(wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(0.0),
-                                            store: wgpu::StoreOp::Discard,
-                                        }),
-                                        stencil_ops: None,
-                                    },
-                                ),
+                                depth_stencil_attachment: None,
                                 ..Default::default()
                             });
                             backdrop_blurs.copy_frame(&frame_copy, &mut pass);
                             backdrop_blurs.composite(&blurred, &mut pass);
                             pass.set_bind_group(0, &overlay_globals_bind_group, &[]);
+                            pass.set_bind_group(1, &instances_bind_group, &[]);
                             viewport_width = rw as f32;
                             viewport_height = rh as f32;
+                            depth_range = None;
                             overlay_copy_back = Some((o_tex, rw, rh));
                             continue;
                         }
@@ -1887,16 +2092,20 @@ impl WgpuRendererCore {
                                 .backdrop_blurs
                                 .as_mut()
                                 .context("backdrop blurs were not prepared")?;
-                            let blurred = backdrop_blurs.blur(
+                            let (blurred, _) = backdrop_blurs.blur(
                                 &resources.device,
                                 &mut encoder,
                                 frame,
+                                frame_view,
                                 group,
                                 [frame.width() as f32, frame.height() as f32],
+                                None,
                             );
-                            pass = continue_main_pass(&mut encoder, frame_view, Some(depth_view));
+                            pass = continue_main_pass(&mut encoder, frame_view, None);
                             backdrop_blurs.composite(&blurred, &mut pass);
                             pass.set_bind_group(0, &globals_bind_group, &[]);
+                            pass.set_bind_group(1, &instances_bind_group, &[]);
+                            depth_range = None;
                         }
                     }
                     // Native views are only composited by the Metal renderer.
@@ -2100,11 +2309,7 @@ impl WgpuRendererCore {
         let frame_w = frame_size.width.0 as u32;
         let frame_h = frame_size.height.0 as u32;
         let frame_area = (frame_w as u64) * (frame_h as u64);
-        let mut depth_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        if self.transient_attachments {
-            depth_usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-        }
-        if let (Some(color), Some(depth)) = (&self.overlay_color, &self.overlay_depth) {
+        if let Some(color) = &self.overlay_color {
             let cw = color.texture.width();
             let ch = color.texture.height();
             if cw >= min_width
@@ -2113,9 +2318,6 @@ impl WgpuRendererCore {
                 && ch <= frame_h
                 && (cw as u64) * (ch as u64) * 3 <= frame_area
                 && color.texture.format() == self.target_format
-                && depth.texture.width() == cw
-                && depth.texture.height() == ch
-                && depth.texture.usage() == depth_usage
             {
                 return (cw, ch);
             }
@@ -2141,34 +2343,25 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_texture = self
-            .resources()
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("overlay_depth_texture"),
-                size: wgpu::Extent3d {
-                    width: min_width,
-                    height: min_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: depth_usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.overlay_color = Some(DepthTexture {
             texture: color_texture,
             view: color_view,
         });
-        self.overlay_depth = Some(DepthTexture {
-            texture: depth_texture,
-            view: depth_view,
-        });
         (min_width, min_height)
+    }
+
+    fn stage_instance_slice<T>(staging: &mut Vec<u8>, instances: &[T]) -> Result<InstanceBinding> {
+        if instances.is_empty() {
+            return Ok(InstanceBinding { first_instance: 0 });
+        }
+        let stride = std::mem::size_of::<T>().max(1);
+        let offset = staging.len().next_multiple_of(stride);
+        staging.resize(offset, 0);
+        let first_instance =
+            u32::try_from(offset / stride).context("instance index exceeds u32 range")?;
+        let data = unsafe { Self::instance_bytes(instances) };
+        staging.extend_from_slice(data);
+        Ok(InstanceBinding { first_instance })
     }
 
     fn write_instances(
@@ -2176,38 +2369,73 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        if !self.uses_texture_instance_data {
+            let mut staging = std::mem::take(&mut self.instance_staging);
+            staging.clear();
+            let result = (|| -> Result<InstanceBindings> {
+                let quads = Self::stage_instance_slice(&mut staging, &scene.quads)?;
+                let shadows = Self::stage_instance_slice(&mut staging, &scene.shadows)?;
+                let underlines = Self::stage_instance_slice(&mut staging, &scene.underlines)?;
+                let monochrome_sprites =
+                    Self::stage_instance_slice(&mut staging, &scene.monochrome_sprites)?;
+                let subpixel_sprites =
+                    Self::stage_instance_slice(&mut staging, &scene.subpixel_sprites)?;
+                let polychrome_sprites =
+                    Self::stage_instance_slice(&mut staging, &scene.polychrome_sprites)?;
+                let path_tiles = if scene.paths.is_empty() {
+                    PathTileBinding::default()
+                } else {
+                    let mut paint_data = Vec::with_capacity(scene.paths.len());
+                    let mut curve_data = Vec::new();
+                    let mut tile_data = Vec::new();
+                    for path in &scene.paths {
+                        path.append_to(&mut paint_data, &mut curve_data, &mut tile_data);
+                    }
+                    let paints = Self::stage_instance_slice(&mut staging, &paint_data)?;
+                    let curves = Self::stage_instance_slice(&mut staging, &curve_data)?;
+                    let tiles = Self::stage_instance_slice(&mut staging, &tile_data)?;
+                    PathTileBinding {
+                        tiles,
+                        paint_base: paints.first_instance,
+                        curve_base: curves.first_instance,
+                    }
+                };
+                if !staging.is_empty() {
+                    let padded = staging.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+                    staging.resize(padded, 0);
+                    if staging.len() as u64 > self.instance_data_capacity {
+                        self.grow_instance_data(staging.len() as u64)?;
+                    }
+                    if let InstanceData::Storage { buffer, .. } = &self.resources().instance_data {
+                        self.resources().queue.write_buffer(buffer, 0, &staging);
+                    }
+                }
+                *instance_offset = staging.len() as u64;
+                Ok(InstanceBindings {
+                    quads,
+                    shadows,
+                    path_tiles,
+                    underlines,
+                    monochrome_sprites,
+                    subpixel_sprites,
+                    polychrome_sprites,
+                })
+            })();
+            self.instance_staging = staging;
+            return result;
+        }
+
         Ok(InstanceBindings {
-            quads: self.write_instance_binding(
-                "quads_bind_group",
-                instance_offset,
-                &scene.quads,
-            )?,
-            shadows: self.write_instance_binding(
-                "shadows_bind_group",
-                instance_offset,
-                &scene.shadows,
-            )?,
+            quads: self.write_instance_binding(instance_offset, &scene.quads)?,
+            shadows: self.write_instance_binding(instance_offset, &scene.shadows)?,
             path_tiles: self.write_path_tiles(scene, instance_offset)?,
-            underlines: self.write_instance_binding(
-                "underlines_bind_group",
-                instance_offset,
-                &scene.underlines,
-            )?,
-            monochrome_sprites: self.write_instance_binding(
-                "monochrome_sprites_bind_group",
-                instance_offset,
-                &scene.monochrome_sprites,
-            )?,
-            subpixel_sprites: self.write_instance_binding(
-                "subpixel_sprites_bind_group",
-                instance_offset,
-                &scene.subpixel_sprites,
-            )?,
-            polychrome_sprites: self.write_instance_binding(
-                "polychrome_sprites_bind_group",
-                instance_offset,
-                &scene.polychrome_sprites,
-            )?,
+            underlines: self.write_instance_binding(instance_offset, &scene.underlines)?,
+            monochrome_sprites: self
+                .write_instance_binding(instance_offset, &scene.monochrome_sprites)?,
+            subpixel_sprites: self
+                .write_instance_binding(instance_offset, &scene.subpixel_sprites)?,
+            polychrome_sprites: self
+                .write_instance_binding(instance_offset, &scene.polychrome_sprites)?,
         })
     }
 
@@ -2235,10 +2463,10 @@ impl WgpuRendererCore {
             })
     }
 
-    fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
+    fn prepare_texture_bind_groups(&mut self, batches: &[PrimitiveBatch]) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
-        for batch in scene.batches() {
-            let texture_id = match batch {
+        for batch in batches {
+            let texture_id = match *batch {
                 PrimitiveBatch::MonochromeSprites { texture_id, .. }
                 | PrimitiveBatch::SubpixelSprites { texture_id, .. }
                 | PrimitiveBatch::PolychromeSprites { texture_id, .. } => texture_id,
@@ -2292,7 +2520,6 @@ impl WgpuRendererCore {
             return;
         }
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.draw(
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
@@ -2317,7 +2544,6 @@ impl WgpuRendererCore {
             return Ok(());
         };
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
         pass.set_bind_group(2, &texture.bind_group, &[]);
         pass.draw(
             0..4,
@@ -2400,53 +2626,24 @@ impl WgpuRendererCore {
         let resources = self.resources();
         if !data.is_empty() {
             match &resources.instance_data {
-                InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
+                InstanceData::Storage { buffer, .. } => {
+                    resources.queue.write_buffer(buffer, offset, data)
+                }
                 InstanceData::Texture { .. } => {
                     Self::write_instance_texture(resources, offset, data)
                 }
             }
         }
-        Ok(InstanceAllocation {
-            offset,
-            size: (data.len() as u64).max(16),
-            first_instance,
-        })
-    }
-
-    fn instance_binding_resource(
-        &self,
-        allocation: &InstanceAllocation,
-    ) -> wgpu::BindingResource<'_> {
-        match &self.resources().instance_data {
-            InstanceData::Storage(buffer) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset: allocation.offset,
-                size: NonZeroU64::new(allocation.size),
-            }),
-            InstanceData::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
-        }
+        Ok(InstanceAllocation { first_instance })
     }
 
     fn write_instance_binding<T>(
         &mut self,
-        label: &str,
         instance_offset: &mut u64,
         instances: &[T],
     ) -> Result<InstanceBinding> {
         let allocation = self.write_instance_data(instance_offset, instances)?;
-        let resources = self.resources();
-        let bind_group = resources
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &resources.bind_group_layouts.instances,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.instance_binding_resource(&allocation),
-                }],
-            });
         Ok(InstanceBinding {
-            bind_group,
             first_instance: allocation.first_instance,
         })
     }
@@ -2456,6 +2653,9 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<PathTileBinding> {
+        if scene.paths.is_empty() {
+            return Ok(PathTileBinding::default());
+        }
         let mut paint_data = Vec::with_capacity(scene.paths.len());
         let mut curve_data = Vec::new();
         let mut tile_data = Vec::new();
@@ -2474,43 +2674,8 @@ impl WgpuRendererCore {
         let curves = self.write_instance_data(instance_offset, &curve_data)?;
         let tiles = self.write_instance_data(instance_offset, &tile_data)?;
 
-        let resources = self.resources();
-        let bind_group = if self.uses_texture_instance_data {
-            resources
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("path_tiles_bind_group"),
-                    layout: &resources.bind_group_layouts.path_tiles,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.instance_binding_resource(&tiles),
-                    }],
-                })
-        } else {
-            resources
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("path_tiles_bind_group"),
-                    layout: &resources.bind_group_layouts.path_tiles,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.instance_binding_resource(&tiles),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.instance_binding_resource(&curves),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.instance_binding_resource(&paints),
-                        },
-                    ],
-                })
-        };
         Ok(PathTileBinding {
             tiles: InstanceBinding {
-                bind_group,
                 first_instance: tiles.first_instance,
             },
             paint_base: paints.first_instance,
@@ -2628,18 +2793,20 @@ impl WgpuRendererCore {
         let resources = self.resources_mut();
         if uses_texture_instance_data {
             let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
-            let (instance_data, actual_capacity) =
-                Self::create_instance_texture(&resources.device, capacity, max_texture_dimension);
+            let (instance_data, actual_capacity) = Self::create_instance_texture(
+                &resources.device,
+                &resources.bind_group_layouts,
+                capacity,
+                max_texture_dimension,
+            );
             resources.instance_data = instance_data;
             self.instance_data_capacity = actual_capacity;
         } else {
-            resources.instance_data =
-                InstanceData::Storage(resources.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("instance_buffer"),
-                    size: capacity,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
+            resources.instance_data = Self::create_instance_storage(
+                &resources.device,
+                &resources.bind_group_layouts,
+                capacity,
+            );
             self.instance_data_capacity = capacity;
         }
         Ok(())
@@ -4175,5 +4342,164 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_shadow_fast_path_matches_general_shadow_shader() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(128, 128);
+
+        let make_shadow = |radii: Corners<gpui::ScaledPixels>, blur: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 128.0, 128.0, gpui::white()));
+            let shadow_bounds = Bounds {
+                origin: Point {
+                    x: 0.0.into(),
+                    y: 0.0.into(),
+                },
+                size: Size {
+                    width: 128.0.into(),
+                    height: 128.0.into(),
+                },
+            };
+            let shape_bounds = Bounds {
+                origin: Point {
+                    x: 32.0.into(),
+                    y: 32.0.into(),
+                },
+                size: Size {
+                    width: 64.0.into(),
+                    height: 64.0.into(),
+                },
+            };
+            scene.insert_primitive(gpui::Shadow {
+                order: 0,
+                blur_radius: blur.into(),
+                bounds: shadow_bounds,
+                corner_radii: radii,
+                shape_bounds,
+                shape_corner_radii: radii,
+                content_mask: ContentMask {
+                    bounds: shadow_bounds,
+                },
+                color: Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.5,
+                },
+                inset: false.into(),
+                pad: 0,
+            });
+            scene.finish();
+            scene
+        };
+
+        for (radius, blur) in [(0.0f32, 16.0f32), (12.0, 16.0), (24.0, 20.0), (16.0, 4.0)] {
+            let fast_scene = make_shadow(Corners::all(radius.into()), blur);
+            // Tiny mismatch in one corner routes through the general `fs_shadow` shader.
+            let ref_scene = make_shadow(
+                Corners {
+                    top_left: radius.into(),
+                    top_right: (radius + 1e-4).into(),
+                    bottom_right: radius.into(),
+                    bottom_left: radius.into(),
+                },
+                blur,
+            );
+            let fast_img = renderer.render_scene_to_image(&fast_scene, size)?;
+            let ref_img = renderer.render_scene_to_image(&ref_scene, size)?;
+            let max_diff = fast_img
+                .as_raw()
+                .iter()
+                .zip(ref_img.as_raw())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 3,
+                "radius={radius} blur={blur}: max channel diff {max_diff} > 3"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_viewport_background_quad_folds_into_clear_color() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(64, 64);
+
+        let bg = Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+        let mut folded_scene = Scene::default();
+        folded_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, bg));
+        folded_scene.insert_primitive(gpui::Quad {
+            corner_radii: Corners::all(8.0.into()),
+            ..solid_quad(16.0, 16.0, 32.0, 32.0, gpui::blue())
+        });
+        folded_scene.finish();
+
+        // A slightly smaller quad cannot fold into clear; compare interior pixels.
+        let mut unfolded_scene = Scene::default();
+        unfolded_scene.insert_primitive(solid_quad(1.0, 1.0, 62.0, 62.0, bg));
+        unfolded_scene.insert_primitive(gpui::Quad {
+            corner_radii: Corners::all(8.0.into()),
+            ..solid_quad(16.0, 16.0, 32.0, 32.0, gpui::blue())
+        });
+        unfolded_scene.finish();
+
+        let folded_img = renderer.render_scene_to_image(&folded_scene, size)?;
+        let unfolded_img = renderer.render_scene_to_image(&unfolded_scene, size)?;
+        for y in 2..62 {
+            for x in 2..62 {
+                let a = folded_img.get_pixel(x, y).0;
+                let b = unfolded_img.get_pixel(x, y).0;
+                for c in 0..4 {
+                    assert!(
+                        a[c].abs_diff(b[c]) <= 1,
+                        "mismatch at ({x},{y}) channel {c}: folded={a:?} unfolded={b:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renderer_switches_between_depthless_and_depth_passes() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(64, 64);
+
+        // Depthless scene: rounded quad only (`has_opaque_quad == false`).
+        let mut depthless = Scene::default();
+        depthless.insert_primitive(gpui::Quad {
+            corner_radii: Corners::all(8.0.into()),
+            ..solid_quad(8.0, 8.0, 48.0, 48.0, gpui::green())
+        });
+        depthless.finish();
+
+        // Depth-attached scene: two overlapping opaque unrounded quads (`has_opaque_quad == true`).
+        let mut with_depth = Scene::default();
+        with_depth.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red()));
+        with_depth.insert_primitive(solid_quad(16.0, 16.0, 32.0, 32.0, gpui::blue()));
+        with_depth.finish();
+
+        let img1 = renderer.render_scene_to_image(&depthless, size)?;
+        assert_eq!(img1.get_pixel(32, 32).0, [0, 128, 0, 255]);
+
+        let img2 = renderer.render_scene_to_image(&with_depth, size)?;
+        assert_eq!(img2.get_pixel(4, 4).0, [255, 0, 0, 255]);
+        assert_eq!(img2.get_pixel(32, 32).0, [0, 0, 255, 255]);
+
+        let img3 = renderer.render_scene_to_image(&depthless, size)?;
+        assert_eq!(img3.get_pixel(32, 32).0, [0, 128, 0, 255]);
+        Ok(())
     }
 }

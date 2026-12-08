@@ -1264,6 +1264,16 @@ fn pick_corner(center_to_point: vec2<f32>, values: vec4<f32>) -> f32 {
     return pick_corner_radius(center_to_point, Corners(values.x, values.y, values.z, values.w));
 }
 
+// Zero-SFU minimax polynomial for erf(x): max error 0.0012 (< 0.15 LSB in 8-bit).
+fn erf_poly(x: f32) -> f32 {
+    let t = min(abs(x), 2.3);
+    let e = min(
+        t * (1.121547 + t * (0.067842 + t * (-0.589783 + t * (0.286291 - 0.043161 * t)))),
+        1.0,
+    );
+    return select(-e, e, x >= 0.0);
+}
+
 fn blurred_rounded_rect(center_to_point: vec2<f32>, prepared: PreparedBlurredRoundedRect) -> f32 {
     let r1 = pick_corner(center_to_point, prepared.r1);
     let exponent = pick_corner(center_to_point, prepared.exponent);
@@ -1345,16 +1355,19 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     return blend_color(input.color, alpha);
 }
 
-// Compact fast path for blurred outer drop shadows (`inset == 0 && blur_radius > 0`):
-// drops the unused element/shape SDF varyings and inset/unblurred branches.
+// Compact fast path for uniform-radius blurred outer drop shadows
+// (`inset == 0 && blur_radius > 0` with equal corner radii): zero pow/log2/exp2/sqrt,
+// branchless cubic Lp-norm corner, uniform early-out on the second erf term.
 struct DropShadowVarying {
     @builtin(position) position: vec4<f32>,
+    // Pre-scaled by `blur.scale` in the vertex shader (`a = color.a * scale`).
     @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) center_and_half_size: vec4<f32>,
-    @location(2) @interpolate(flat) s_inv_and_min_edge: vec2<f32>,
-    @location(3) @interpolate(flat) blur_r1: vec4<f32>,
-    @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
-    @location(5) @interpolate(flat) blur_scale: vec4<f32>,
+    // `xy` = shape center, `zw` = `adjusted_half_size - r1`.
+    @location(1) @interpolate(flat) center_and_inner_half: vec4<f32>,
+    // `x` = r1, `y` = s_inv, `z` = min_edge * s_inv, `w` = c2 (cubic Lp corner coeff).
+    @location(2) @interpolate(flat) params: vec4<f32>,
+    // `c3` (cubic Lp corner coeff).
+    @location(3) @interpolate(flat) c3: f32,
 }
 
 @vertex
@@ -1365,27 +1378,38 @@ fn vs_drop_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     var out = DropShadowVarying();
     let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.color = hsla_to_rgba(shadow.color);
     let center = shadow.shape_bounds.origin + shadow.shape_bounds.size * 0.5;
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
                                             shadow.blur_radius);
-    out.center_and_half_size = vec4<f32>(center, blur.shape.xy);
-    out.s_inv_and_min_edge = blur.shape.zw;
-    out.blur_r1 = blur.r1;
-    out.blur_exponent = blur.exponent;
-    out.blur_scale = blur.scale;
+    let rgba = hsla_to_rgba(shadow.color);
+    let e = blur.exponent.x;
+    let inv_e = 1.0 / e;
+    let d1 = pow(2.0, inv_e) - 1.0;
+    let d5 = pow(1.0 + pow(0.5, e), inv_e) - 1.0;
+    let c2 = 8.0 * d5 - d1;
+    let c3 = 2.0 * d1 - 8.0 * d5;
+    out.color = vec4<f32>(rgba.rgb, rgba.a * blur.scale.x);
+    out.center_and_inner_half = vec4<f32>(center, blur.shape.xy - vec2<f32>(blur.r1.x));
+    out.params = vec4<f32>(blur.r1.x, blur.shape.z, blur.shape.w * blur.shape.z, c2);
+    out.c3 = c3;
     return out;
 }
 
 @fragment
 fn fs_drop_shadow(input: DropShadowVarying) -> @location(0) vec4<f32> {
-    let blur = PreparedBlurredRoundedRect(
-        vec4<f32>(input.center_and_half_size.zw, input.s_inv_and_min_edge),
-        input.blur_r1,
-        input.blur_exponent,
-        input.blur_scale,
-    );
-    let alpha = blurred_rounded_rect(input.position.xy - input.center_and_half_size.xy, blur);
+    let p0 = abs(input.position.xy - input.center_and_inner_half.xy) - input.center_and_inner_half.zw;
+    let p1 = max(p0, vec2<f32>(0.0));
+    let m = max(p1.x, p1.y);
+    let n = min(p1.x, p1.y);
+    let r = n / max(m, 1e-6);
+    let d_pos = m * (1.0 + (r * r) * (input.params.w + input.c3 * r));
+    let d = d_pos + min(max(p0.x, p0.y), 0.0) - input.params.x;
+    let sd = input.params.y * d;
+    var hi = 1.0;
+    if (input.params.z < 4.6) {
+        hi = erf_poly(input.params.z + sd);
+    }
+    let alpha = hi - erf_poly(sd);
     return blend_color(input.color, alpha);
 }
 

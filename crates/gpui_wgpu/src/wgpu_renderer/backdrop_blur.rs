@@ -97,16 +97,30 @@ struct Composite {
     corner_radii: [f32; 4],
 }
 
+const UNIFORM_BINDING_SIZE: u64 = {
+    let blur = std::mem::size_of::<BlurPass>() as u64;
+    let comp = std::mem::size_of::<Composite>() as u64;
+    if blur > comp { blur } else { comp }
+};
+
 struct PooledTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    uniforms_generation: u64,
 }
 
 impl PooledTexture {
-    /// A texture of at least `width` by `height`, kept in `slot`.
+    /// A texture of at least `width` by `height`, kept in `slot`, with a
+    /// cached bind group matching `uniforms_generation`.
+    #[allow(clippy::too_many_arguments)]
     fn fit<'a>(
         slot: &'a mut Option<PooledTexture>,
         device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+        uniforms_generation: u64,
         width: u32,
         height: u32,
     ) -> &'a PooledTexture {
@@ -134,7 +148,20 @@ impl PooledTexture {
                 texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            *slot = Some(PooledTexture { texture, view });
+            let bind_group =
+                BackdropBlurs::make_bind_group(device, layout, uniforms, sampler, &view);
+            *slot = Some(PooledTexture {
+                texture,
+                view,
+                bind_group,
+                uniforms_generation,
+            });
+        } else if let Some(pooled) = slot.as_mut()
+            && pooled.uniforms_generation != uniforms_generation
+        {
+            pooled.bind_group =
+                BackdropBlurs::make_bind_group(device, layout, uniforms, sampler, &pooled.view);
+            pooled.uniforms_generation = uniforms_generation;
         }
         slot.as_ref().expect("the slot was just filled")
     }
@@ -161,11 +188,17 @@ struct Slot {
 }
 
 /// A blur ready under the frame, put back once the main pass resumes.
-pub(super) struct Blurred(wgpu::BindGroup);
+pub(super) struct Blurred {
+    bind_group: wgpu::BindGroup,
+    offset: u32,
+}
 
 /// Bound frame texture ready for an in-pass `fs_copy` blit into the scoped
 /// overlay target.
-pub(super) struct FrameCopy(wgpu::BindGroup);
+pub(super) struct FrameCopy {
+    bind_group: wgpu::BindGroup,
+    offset: u32,
+}
 
 pub(super) struct BackdropBlurs {
     layout: wgpu::BindGroupLayout,
@@ -176,6 +209,7 @@ pub(super) struct BackdropBlurs {
     add: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
+    uniforms_generation: u64,
     alignment: u64,
     /// This frame's uniform records, written before it is submitted.
     staged: Vec<u8>,
@@ -192,7 +226,7 @@ impl BackdropBlurs {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -296,17 +330,8 @@ impl BackdropBlurs {
             triangles,
             None,
         );
-        // Composite inside the resumed main pass so the frame does not pay for
-        // an extra full-target LOAD/STORE render pass just to drop depth.
-        let main_pass_depth = || {
-            Some(wgpu::DepthStencilState {
-                format: super::DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            })
-        };
+        // Composite inside the resumed main or overlay pass, which never uses
+        // the opaque depth prepass and therefore has no depth attachment.
         let copy = pipeline(
             "backdrop_blur_copy",
             &passes,
@@ -315,7 +340,7 @@ impl BackdropBlurs {
             surface_format,
             None,
             triangles,
-            main_pass_depth(),
+            None,
         );
         // The frame keeps what the blur does not cover...
         let clear = pipeline(
@@ -330,7 +355,7 @@ impl BackdropBlurs {
                 operation: wgpu::BlendOperation::Add,
             }),
             strip,
-            main_pass_depth(),
+            None,
         );
         // ...and takes the blur where it does.
         let add = pipeline(
@@ -345,7 +370,7 @@ impl BackdropBlurs {
                 operation: wgpu::BlendOperation::Add,
             }),
             strip,
-            main_pass_depth(),
+            None,
         );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -364,7 +389,11 @@ impl BackdropBlurs {
             clear,
             add,
             sampler,
-            uniforms: Self::create_uniforms(device, bytes_per_blur(alignment) * 4),
+            uniforms: Self::create_uniforms(
+                device,
+                bytes_per_blur(alignment) * 4 + UNIFORM_BINDING_SIZE,
+            ),
+            uniforms_generation: 0,
             alignment,
             staged: Vec::new(),
             slots: Vec::new(),
@@ -385,9 +414,11 @@ impl BackdropBlurs {
     pub(super) fn begin_frame(&mut self, device: &wgpu::Device, count: usize) {
         self.staged.clear();
         let copy_bytes = (std::mem::size_of::<BlurPass>() as u64).next_multiple_of(self.alignment);
-        let needed = count as u64 * bytes_per_blur(self.alignment) + copy_bytes;
+        let needed =
+            count as u64 * bytes_per_blur(self.alignment) + copy_bytes + UNIFORM_BINDING_SIZE;
         if self.uniforms.size() < needed {
             self.uniforms = Self::create_uniforms(device, needed.next_power_of_two());
+            self.uniforms_generation = self.uniforms_generation.wrapping_add(1);
         }
     }
 
@@ -399,33 +430,34 @@ impl BackdropBlurs {
         }
     }
 
-    fn push<T: Pod>(&mut self, record: &T) -> u64 {
-        let offset = self.staged.len() as u64;
+    fn push<T: Pod>(&mut self, record: &T) -> u32 {
+        let offset = self.staged.len() as u32;
         self.staged.extend_from_slice(bytemuck::bytes_of(record));
         self.staged.resize(
             self.staged.len().next_multiple_of(self.alignment as usize),
             0,
         );
-        debug_assert!(self.staged.len() as u64 <= self.uniforms.size());
+        debug_assert!(u64::from(offset) + UNIFORM_BINDING_SIZE <= self.uniforms.size());
         offset
     }
 
-    fn bind_group<T>(
-        &self,
+    fn make_bind_group(
         device: &wgpu::Device,
-        offset: u64,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
         source: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("backdrop_blur_bind_group"),
-            layout: &self.layout,
+            layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniforms,
-                        offset,
-                        size: NonZeroU64::new(std::mem::size_of::<T>() as u64),
+                        buffer: uniforms,
+                        offset: 0,
+                        size: NonZeroU64::new(UNIFORM_BINDING_SIZE),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -434,7 +466,7 @@ impl BackdropBlurs {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         })
@@ -443,16 +475,14 @@ impl BackdropBlurs {
     #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
-        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         down: bool,
         record: BlurPass,
-        source: &wgpu::TextureView,
+        source_bind_group: &wgpu::BindGroup,
         target: &wgpu::TextureView,
         (width, height): (u32, u32),
     ) {
         let offset = self.push(&record);
-        let bind_group = self.bind_group::<BlurPass>(device, offset, source);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("backdrop_blur_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -473,23 +503,34 @@ impl BackdropBlurs {
         pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, width, height);
         pass.set_pipeline(if down { &self.down } else { &self.gaussian });
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, source_bind_group, &[offset]);
         pass.draw(0..3, 0..1);
     }
 
     /// Blurs what `frame` holds under each of `blurs`, which must not
     /// overlap one another: one order of the scene. `composite_viewport` is
     /// the size of the target attachment the composite pass draws into.
+    /// Returns the blurred layers plus a `FrameCopy` bind group if `copy_viewport`
+    /// is provided, sharing the single bind group created for `frame_view`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn blur(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::Texture,
+        frame_view: &wgpu::TextureView,
         blurs: &[BackdropBlur],
         composite_viewport: [f32; 2],
-    ) -> Vec<Blurred> {
+        copy_viewport: Option<[f32; 2]>,
+    ) -> (Vec<Blurred>, Option<FrameCopy>) {
         let frame_size = [frame.width() as f32, frame.height() as f32];
-        let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
+        let frame_bind_group = Self::make_bind_group(
+            device,
+            &self.layout,
+            &self.uniforms,
+            &self.sampler,
+            frame_view,
+        );
         let mut slots = std::mem::take(&mut self.slots);
         slots.resize_with(slots.len().max(blurs.len()), Slot::default);
 
@@ -523,14 +564,26 @@ impl BackdropBlurs {
             };
 
             let mut size = ((right - left) as u32, (bottom - top) as u32);
-            let mut source = frame_view.clone();
+            let mut source_bg = frame_bind_group.clone();
             let mut src_origin = [left, top];
             let mut src_min_texel = [0.5f32, 0.5f32];
             let mut src_max_texel = [frame_size[0] - 0.5, frame_size[1] - 0.5];
             let mut src_texel_size = texel_size(frame);
             for (&(factor, tap_count), level) in steps.iter().zip(&mut slot.levels[..steps.len()]) {
                 size = (size.0.div_ceil(factor), size.1.div_ceil(factor));
-                let target = PooledTexture::fit(level, device, size.0, size.1);
+                let target = PooledTexture::fit(
+                    level,
+                    device,
+                    &self.layout,
+                    &self.uniforms,
+                    &self.sampler,
+                    self.uniforms_generation,
+                    size.0,
+                    size.1,
+                );
+                let target_view = target.view.clone();
+                let target_bg = target.bind_group.clone();
+                let target_texel = texel_size(&target.texture);
                 let f = factor as f32;
                 let record = BlurPass {
                     uv_origin: [
@@ -553,17 +606,31 @@ impl BackdropBlurs {
                     _pad: [0; 2],
                     taps: [[0.0; 4]; 4],
                 };
-                self.run(device, encoder, true, record, &source, &target.view, size);
-                source = target.view.clone();
+                self.run(encoder, true, record, &source_bg, &target_view, size);
+                source_bg = target_bg;
                 src_origin = [0.0, 0.0];
                 src_min_texel = [0.5, 0.5];
                 src_max_texel = [size.0 as f32 - 0.5, size.1 as f32 - 0.5];
-                src_texel_size = texel_size(&target.texture);
+                src_texel_size = target_texel;
             }
             let smallest = slot.levels[steps.len() - 1]
                 .as_ref()
                 .expect("every downsample step has its texture");
-            let scratch = PooledTexture::fit(&mut slot.scratch, device, size.0, size.1);
+            let smallest_view = smallest.view.clone();
+            let smallest_bg = smallest.bind_group.clone();
+            let scratch = PooledTexture::fit(
+                &mut slot.scratch,
+                device,
+                &self.layout,
+                &self.uniforms,
+                &self.sampler,
+                self.uniforms_generation,
+                size.0,
+                size.1,
+            );
+            let scratch_view = scratch.view.clone();
+            let scratch_bg = scratch.bind_group.clone();
+            let scratch_texel_size = texel_size(&scratch.texture);
             let shrink = (1u32 << levels) as f32;
             let (center_weight, tap_count, taps) = gaussian_taps(sigma / shrink);
             let across = BlurPass {
@@ -584,8 +651,7 @@ impl BackdropBlurs {
                 _pad: [0; 2],
                 taps,
             };
-            self.run(device, encoder, false, across, &source, &scratch.view, size);
-            let scratch_texel_size = texel_size(&scratch.texture);
+            self.run(encoder, false, across, &source_bg, &scratch_view, size);
             let down = BlurPass {
                 uv_origin: [0.0, 0.0],
                 uv_scale: scratch_texel_size,
@@ -604,15 +670,7 @@ impl BackdropBlurs {
                 _pad: [0; 2],
                 taps,
             };
-            self.run(
-                device,
-                encoder,
-                false,
-                down,
-                &scratch.view,
-                &smallest.view,
-                size,
-            );
+            self.run(encoder, false, down, &scratch_bg, &smallest_view, size);
 
             let radii = blur.corner_radii;
             let offset = self.push(&Composite {
@@ -634,54 +692,48 @@ impl BackdropBlurs {
                     radii.bottom_left.0,
                 ],
             });
-            blurred.push(Blurred(self.bind_group::<Composite>(
-                device,
+            blurred.push(Blurred {
+                bind_group: smallest_bg,
                 offset,
-                &smallest.view,
-            )));
+            });
         }
 
-        self.slots = slots;
-        blurred
-    }
+        let frame_copy = copy_viewport.map(|viewport| {
+            let record = BlurPass {
+                uv_origin: [0.0, 0.0],
+                uv_scale: [0.0, 0.0],
+                min_uv: [0.0, 0.0],
+                max_uv: [0.0, 0.0],
+                step_uv: [0.0, 0.0],
+                viewport_size: viewport,
+                center_weight: 0.0,
+                tap_count: 0,
+                _pad: [0; 2],
+                taps: [[0.0; 4]; 4],
+            };
+            let offset = self.push(&record);
+            FrameCopy {
+                bind_group: frame_bind_group,
+                offset,
+            }
+        });
 
-    /// Prepares a bind group that copies `(0..viewport)` from `frame` into
-    /// the scoped overlay pass via `copy_frame` under `LoadOp::DontCare`.
-    pub(super) fn prepare_copy(
-        &mut self,
-        device: &wgpu::Device,
-        frame: &wgpu::Texture,
-        viewport: [f32; 2],
-    ) -> FrameCopy {
-        let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
-        let record = BlurPass {
-            uv_origin: [0.0, 0.0],
-            uv_scale: [0.0, 0.0],
-            min_uv: [0.0, 0.0],
-            max_uv: [0.0, 0.0],
-            step_uv: [0.0, 0.0],
-            viewport_size: viewport,
-            center_weight: 0.0,
-            tap_count: 0,
-            _pad: [0; 2],
-            taps: [[0.0; 4]; 4],
-        };
-        let offset = self.push(&record);
-        FrameCopy(self.bind_group::<BlurPass>(device, offset, &frame_view))
+        self.slots = slots;
+        (blurred, frame_copy)
     }
 
     /// Blits the top-left overlay region from `frame` into the current render
     /// pass, replacing `copy_texture_to_texture` + `LoadOp::Load`.
     pub(super) fn copy_frame(&self, copy: &FrameCopy, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.copy);
-        pass.set_bind_group(0, &copy.0, &[]);
+        pass.set_bind_group(0, &copy.bind_group, &[copy.offset]);
         pass.draw(0..3, 0..1);
     }
 
     /// Puts `blurred` back into the frame the main pass draws to.
     pub(super) fn composite(&self, blurred: &[Blurred], pass: &mut wgpu::RenderPass<'_>) {
-        for Blurred(bind_group) in blurred {
-            pass.set_bind_group(0, bind_group, &[]);
+        for Blurred { bind_group, offset } in blurred {
+            pass.set_bind_group(0, bind_group, &[*offset]);
             pass.set_pipeline(&self.clear);
             pass.draw(0..4, 0..1);
             pass.set_pipeline(&self.add);

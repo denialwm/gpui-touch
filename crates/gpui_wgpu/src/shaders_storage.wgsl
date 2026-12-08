@@ -28,11 +28,11 @@ fn load_path_tile(instance_id: u32) -> PathTile {
 }
 
 fn load_path_curve(index: u32) -> PathCurve {
-    return b_path_curves[index];
+    return b_path_curves[globals.path_curve_base + index];
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    return b_path_paints[index];
+    return b_path_paints[globals.path_paint_base + index];
 }
 
 fn load_underline(instance_id: u32) -> Underline {
