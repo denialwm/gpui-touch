@@ -1,9 +1,11 @@
 mod backdrop_blur;
+mod shadow_cache;
 
 use crate::shader_modules::{self, ShaderModules};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use backdrop_blur::BackdropBlurs;
+use shadow_cache::{ShadowCache, ShadowSlot};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
@@ -247,6 +249,8 @@ struct WgpuResources {
     instance_data: InstanceData,
     /// Made with the first frame that has a backdrop blur.
     backdrop_blurs: Option<BackdropBlurs>,
+    /// Made with the first frame that has a drop shadow (storage-buffer path).
+    shadow_cache: Option<ShadowCache>,
 }
 
 struct CachedTextureBindGroup {
@@ -267,6 +271,7 @@ struct WgpuRendererCore {
     is_bgr: bool,
     dual_source_blending: bool,
     transient_attachments: bool,
+    supports_compute_blur: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
     overlay_color: Option<DepthTexture>,
@@ -1472,6 +1477,25 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let supports_compute_blur = {
+            let limits = device.limits();
+            let format_features = context
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+            // `cs_gaussian_hv` uses 9,216 bytes of workgroup shared memory;
+            // `Limits::downlevel_defaults()` caps `max_compute_workgroup_storage_size` at 16,352.
+            limits.max_compute_workgroup_storage_size >= 9216
+                && limits.max_compute_invocations_per_workgroup >= 128
+                && limits.max_compute_workgroup_size_x >= 16
+                && limits.max_compute_workgroup_size_y >= 8
+                && limits.max_storage_buffers_per_shader_stage >= 1
+                && limits.max_storage_textures_per_shader_stage >= 1
+                && format_features.allowed_usages.contains(
+                    wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                )
+        };
 
         Self {
             resources: WgpuResources {
@@ -1488,6 +1512,7 @@ impl WgpuRendererCore {
                 overlay_globals_bind_group,
                 instance_data,
                 backdrop_blurs: None,
+                shadow_cache: None,
             },
             atlas,
             gamma_offset,
@@ -1500,6 +1525,7 @@ impl WgpuRendererCore {
             is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
+            supports_compute_blur,
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             overlay_color: None,
@@ -1555,6 +1581,9 @@ impl WgpuRendererCore {
         self.resources.alpha_mode = alpha_mode;
         self.resources.pipelines_with_depth = None;
         self.resources.pipelines_no_depth = None;
+        if let Some(shadow_cache) = self.resources.shadow_cache.as_mut() {
+            shadow_cache.rebuild_pipelines(surface_format, alpha_mode);
+        }
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1748,10 +1777,26 @@ impl WgpuRendererCore {
         if readable.is_some() {
             let resources = &mut self.resources;
             let format = self.target_format;
+            let use_compute = self.supports_compute_blur;
             resources
                 .backdrop_blurs
-                .get_or_insert_with(|| BackdropBlurs::new(&resources.device, format))
+                .get_or_insert_with(|| BackdropBlurs::new(&resources.device, format, use_compute))
                 .begin_frame(&resources.device, scene.backdrop_blurs.len());
+        }
+        let use_shadow_cache = !self.uses_texture_instance_data && !scene.shadows.is_empty();
+        if use_shadow_cache {
+            let resources = &mut self.resources;
+            let format = self.target_format;
+            let alpha_mode = resources.alpha_mode;
+            let cache = resources
+                .shadow_cache
+                .get_or_insert_with(|| ShadowCache::new(&resources.device, format, alpha_mode));
+            cache.ensure_pipeline(
+                &resources.device,
+                &resources.bind_group_layouts.globals,
+                has_opaque_quad,
+            );
+            cache.prepare_frame(&resources.device, &resources.queue, &scene.shadows);
         }
 
         let depth_view = has_opaque_quad.then(|| {
@@ -1935,11 +1980,51 @@ impl WgpuRendererCore {
                                 && s.shape_corner_radii.top_left == s.shape_corner_radii.bottom_right
                                 && s.shape_corner_radii.top_left == s.shape_corner_radii.bottom_left
                         };
+                        let shadow_cache = use_shadow_cache
+                            .then(|| self.resources.shadow_cache.as_ref())
+                            .flatten();
+                        let mut bound_cache = false;
                         let mut run_start = range.start;
                         while run_start < range.end {
+                            if let Some(cache) = shadow_cache {
+                                match cache.slots()[run_start] {
+                                    ShadowSlot::Culled => {
+                                        run_start += 1;
+                                        continue;
+                                    }
+                                    ShadowSlot::Cached(first_cached) => {
+                                        let mut run_end = run_start + 1;
+                                        while run_end < range.end
+                                            && matches!(
+                                                cache.slots()[run_end],
+                                                ShadowSlot::Cached(_)
+                                            )
+                                        {
+                                            run_end += 1;
+                                        }
+                                        let count = (run_end - run_start) as u32;
+                                        if !bound_cache {
+                                            pass.set_bind_group(1, cache.bind_group(), &[]);
+                                            bound_cache = true;
+                                        }
+                                        pass.set_pipeline(cache.pipeline(has_opaque_quad));
+                                        pass.draw(0..4, first_cached..(first_cached + count));
+                                        run_start = run_end;
+                                        continue;
+                                    }
+                                    ShadowSlot::Fallback => {}
+                                }
+                            }
+                            if bound_cache {
+                                pass.set_bind_group(1, &instances_bind_group, &[]);
+                                bound_cache = false;
+                            }
                             let drop = is_drop(&scene.shadows[run_start]);
                             let mut run_end = run_start + 1;
                             while run_end < range.end
+                                && shadow_cache.is_none_or(|c| {
+                                    matches!(c.slots()[run_end], ShadowSlot::Fallback)
+                                })
                                 && is_drop(&scene.shadows[run_end]) == drop
                             {
                                 run_end += 1;
@@ -1956,6 +2041,9 @@ impl WgpuRendererCore {
                                 &mut pass,
                             );
                             run_start = run_end;
+                        }
+                        if bound_cache {
+                            pass.set_bind_group(1, &instances_bind_group, &[]);
                         }
                     }
                     PrimitiveBatch::Paths(range) => {
@@ -4201,7 +4289,19 @@ mod tests {
             naga::valid::Capabilities::empty(),
         );
         validate_wgsl(
+            include_str!("backdrop_blur_down.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
+        validate_wgsl(
+            include_str!("backdrop_blur_gauss.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
+        validate_wgsl(
             include_str!("backdrop_composite.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
+        validate_wgsl(
+            include_str!("shadow_cache.wgsl"),
             naga::valid::Capabilities::empty(),
         );
     }
@@ -4500,6 +4600,210 @@ mod tests {
 
         let img3 = renderer.render_scene_to_image(&depthless, size)?;
         assert_eq!(img3.get_pixel(32, 32).0, [0, 128, 0, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compute_backdrop_blur_matches_render_pass_blur() -> anyhow::Result<()> {
+        let mut compute_renderer = WgpuHeadlessRenderer::new()?;
+        assert!(
+            compute_renderer.core.supports_compute_blur,
+            "Linux Vulkan adapter should support compute backdrop blur"
+        );
+        let mut render_renderer = WgpuHeadlessRenderer::new()?;
+        render_renderer.core.supports_compute_blur = false;
+
+        let size = device_size(256, 256);
+        for blur_radius in [8.0f32, 16.0, 32.0, 73.5] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 256.0, gpui::black()));
+            scene.insert_primitive(solid_quad(0.0, 0.0, 128.0, 256.0, gpui::red()));
+            scene.insert_primitive(solid_quad(128.0, 0.0, 128.0, 128.0, gpui::blue()));
+            scene.insert_primitive(solid_quad(40.0, 40.0, 176.0, 90.0, gpui::white()));
+            let blur_bounds = Bounds {
+                origin: Point {
+                    x: 16.0.into(),
+                    y: 16.0.into(),
+                },
+                size: Size {
+                    width: 224.0.into(),
+                    height: 96.0.into(),
+                },
+            };
+            scene.insert_primitive(gpui::BackdropBlur {
+                order: 0,
+                bounds: blur_bounds,
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: Point {
+                            x: 0.0.into(),
+                            y: 0.0.into(),
+                        },
+                        size: Size {
+                            width: 256.0.into(),
+                            height: 256.0.into(),
+                        },
+                    },
+                },
+                corner_radii: Corners::all(20.0.into()),
+                blur_radius: blur_radius.into(),
+                opacity: 1.0,
+            });
+            scene.finish();
+
+            let compute_img = compute_renderer.render_scene_to_image(&scene, size)?;
+            let render_img = render_renderer.render_scene_to_image(&scene, size)?;
+            assert!(
+                compute_renderer
+                    .core
+                    .resources
+                    .backdrop_blurs
+                    .as_ref()
+                    .is_some_and(BackdropBlurs::uses_compute)
+            );
+            assert!(
+                render_renderer
+                    .core
+                    .resources
+                    .backdrop_blurs
+                    .as_ref()
+                    .is_some_and(|b| !b.uses_compute())
+            );
+
+            let max_diff = compute_img
+                .as_raw()
+                .iter()
+                .zip(render_img.as_raw())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "blur_radius={blur_radius}: max channel diff {max_diff} > 2"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_shadow_matches_analytic_shadow_and_reuses_tiles() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(512, 512);
+
+        let make_scene = |shape: (f32, f32, f32, f32),
+                          radii: Corners<gpui::ScaledPixels>,
+                          blur: f32,
+                          alpha: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 512.0, 512.0, gpui::white()));
+            let full = Bounds {
+                origin: Point {
+                    x: 0.0.into(),
+                    y: 0.0.into(),
+                },
+                size: Size {
+                    width: 512.0.into(),
+                    height: 512.0.into(),
+                },
+            };
+            let shape_bounds = Bounds {
+                origin: Point {
+                    x: shape.0.into(),
+                    y: shape.1.into(),
+                },
+                size: Size {
+                    width: shape.2.into(),
+                    height: shape.3.into(),
+                },
+            };
+            scene.insert_primitive(gpui::Shadow {
+                order: 0,
+                blur_radius: blur.into(),
+                bounds: shape_bounds.dilate((blur * 3.0).into()),
+                corner_radii: radii,
+                shape_bounds,
+                shape_corner_radii: radii,
+                content_mask: ContentMask { bounds: full },
+                color: Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: alpha,
+                },
+                inset: false.into(),
+                pad: 0,
+            });
+            scene.finish();
+            scene
+        };
+
+        // Test small card, pill bar (wide X 9-sliced, short Y exact), large 9-sliced card,
+        // and sharp/medium/Settings-scale blurs across dark-mode and high alphas.
+        let cases = [
+            ((120.0, 120.0, 64.0, 64.0), 12.0f32, 4.0f32, 0.5f32),
+            ((120.0, 120.0, 140.0, 90.0), 16.0, 14.0, 0.35),
+            ((20.0, 180.0, 472.0, 64.0), 22.0, 24.0, 0.18),
+            ((40.0, 40.0, 432.0, 432.0), 44.0, 44.625, 0.18),
+            ((60.0, 60.0, 392.0, 392.0), 44.0, 44.625, 0.5),
+        ];
+        for (shape, radius, blur, alpha) in cases {
+            let cached_scene = make_scene(shape, Corners::all(radius.into()), blur, alpha);
+            // Tiny mismatch in one corner routes through analytic `fs_shadow`.
+            let ref_scene = make_scene(
+                shape,
+                Corners {
+                    top_left: radius.into(),
+                    top_right: (radius + 1e-4).into(),
+                    bottom_right: radius.into(),
+                    bottom_left: radius.into(),
+                },
+                blur,
+                alpha,
+            );
+            let cached_img = renderer.render_scene_to_image(&cached_scene, size)?;
+            let ref_img = renderer.render_scene_to_image(&ref_scene, size)?;
+            let max_diff = cached_img
+                .as_raw()
+                .iter()
+                .zip(ref_img.as_raw())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "shape={shape:?} radius={radius} blur={blur} alpha={alpha}: max diff {max_diff} > 2"
+            );
+        }
+
+        // Verify 9-slice reuse: two different large card sizes with the same
+        // (radius, blur) must share the exact same single atlas tile.
+        let count_before = renderer
+            .core
+            .resources
+            .shadow_cache
+            .as_ref()
+            .expect("shadow cache created")
+            .cached_tile_count();
+        let big_card = make_scene(
+            (30.0, 30.0, 450.0, 410.0),
+            Corners::all(44.0.into()),
+            44.625,
+            0.18,
+        );
+        let _ = renderer.render_scene_to_image(&big_card, size)?;
+        let count_after = renderer
+            .core
+            .resources
+            .shadow_cache
+            .as_ref()
+            .unwrap()
+            .cached_tile_count();
+        assert_eq!(
+            count_before, count_after,
+            "large 9-sliced shadows with same (radius, blur) should reuse one cached tile"
+        );
         Ok(())
     }
 }

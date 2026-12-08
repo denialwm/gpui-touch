@@ -22,7 +22,10 @@ const VARIANTS: &[(&str, &[&str])] = &[
         ],
     ),
     ("BACKDROP_BLUR", &["backdrop_blur.wgsl"]),
+    ("BACKDROP_BLUR_DOWN", &["backdrop_blur_down.wgsl"]),
+    ("BACKDROP_BLUR_GAUSS", &["backdrop_blur_gauss.wgsl"]),
     ("BACKDROP_COMPOSITE", &["backdrop_composite.wgsl"]),
+    ("SHADOW_CACHE", &["shadow_cache.wgsl"]),
 ];
 
 fn main() {
@@ -47,7 +50,11 @@ fn main() {
         .validate(&module)
         .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(&source)));
 
-        writeln!(out, "pub(crate) const {name}: &[(&str, &[u32])] = &[").unwrap();
+        writeln!(
+            out,
+            "pub(crate) const {name}: &[(&str, [u32; 3], &[u32])] = &["
+        )
+        .unwrap();
         for entry_point in &module.entry_points {
             let words = spv::write_vec(
                 &module,
@@ -59,7 +66,13 @@ fn main() {
                 }),
             )
             .unwrap_or_else(|error| panic!("{name} {}: {error}", entry_point.name));
-            write!(out, "    ({:?}, &[", entry_point.name).unwrap();
+            let wg = entry_point.workgroup_size;
+            write!(
+                out,
+                "    ({:?}, [{}, {}, {}], &[",
+                entry_point.name, wg[0], wg[1], wg[2]
+            )
+            .unwrap();
             for word in words {
                 write!(out, "{word:#x},").unwrap();
             }

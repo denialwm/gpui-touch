@@ -10,11 +10,69 @@ use std::num::NonZeroU64;
 
 /// The blurred texture is at most this many halvings below the frame.
 const MAX_LEVELS: usize = 4;
+/// Maximum discrete Gaussian radius handled by the shared-memory compute kernel.
+const COMPUTE_MAX_RADIUS: u32 = 8;
+/// Initial capacity of the compute downsample buffer in packed f16 texels (8 B each).
+const INITIAL_COMPUTE_TEXELS: u64 = 8192;
 /// Half floats keep dark gradients from banding once blurred.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Pooled textures grow in these steps, so a blur that moves or resizes
 /// every frame does not reallocate every frame.
 const POOL_STEP: u32 = 64;
+
+/// Must match `ComputeDownParams` in backdrop_blur_down.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComputeDownParams {
+    uv_origin: [f32; 2],
+    uv_scale: [f32; 2],
+    min_uv: [f32; 2],
+    max_uv: [f32; 2],
+    step_uv: [f32; 2],
+    out_size: [u32; 2],
+    factor: u32,
+    buf_offset: u32,
+    _pad: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<ComputeDownParams>() == 64);
+
+/// Must match `ComputeGaussParams` in backdrop_blur_gauss.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComputeGaussParams {
+    out_size: [u32; 2],
+    radius: u32,
+    buf_offset: u32,
+    weights: [[f32; 4]; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<ComputeGaussParams>() == 64);
+
+/// Precomputes normalized discrete Gaussian weights `w[0..=radius]` for the
+/// shared-memory compute kernel (`radius <= COMPUTE_MAX_RADIUS`).
+fn discrete_gaussian_weights(sigma: f32) -> (u32, [[f32; 4]; 3]) {
+    if !(sigma > 0.0) {
+        return (0, [[1.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]]);
+    }
+    let radius = ((sigma * 2.0).ceil() as u32).min(COMPUTE_MAX_RADIUS);
+    let inv_2s2 = -0.5 / (sigma * sigma);
+    let mut raw = [0.0f32; 9];
+    raw[0] = 1.0;
+    let mut total = 1.0f32;
+    for k in 1..=radius as usize {
+        let d = k as f32;
+        let w = (inv_2s2 * d * d).exp();
+        raw[k] = w;
+        total += 2.0 * w;
+    }
+    let inv_total = 1.0 / total;
+    let mut packed = [[0.0f32; 4]; 3];
+    for k in 0..=radius as usize {
+        packed[k >> 2][k & 3] = raw[k] * inv_total;
+    }
+    (radius, packed)
+}
 
 /// Must match `BlurPass` in backdrop_blur.wgsl.
 #[repr(C)]
@@ -108,6 +166,9 @@ struct PooledTexture {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     uniforms_generation: u64,
+    storage: bool,
+    gauss_bind_group: Option<wgpu::BindGroup>,
+    gauss_generation: (u64, u64),
 }
 
 impl PooledTexture {
@@ -121,16 +182,24 @@ impl PooledTexture {
         uniforms: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
         uniforms_generation: u64,
+        storage: bool,
         width: u32,
         height: u32,
-    ) -> &'a PooledTexture {
+    ) -> &'a mut PooledTexture {
         let fits = slot.as_ref().is_some_and(|pooled| {
-            pooled.texture.width() >= width && pooled.texture.height() >= height
+            pooled.texture.width() >= width
+                && pooled.texture.height() >= height
+                && (!storage || pooled.storage)
         });
         if !fits {
             let (old_width, old_height) = slot.as_ref().map_or((0, 0), |pooled| {
                 (pooled.texture.width(), pooled.texture.height())
             });
+            let mut usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            if storage {
+                usage |= wgpu::TextureUsages::STORAGE_BINDING;
+            }
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("backdrop_blur_texture"),
                 size: wgpu::Extent3d {
@@ -142,8 +211,7 @@ impl PooledTexture {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -155,6 +223,9 @@ impl PooledTexture {
                 view,
                 bind_group,
                 uniforms_generation,
+                storage,
+                gauss_bind_group: None,
+                gauss_generation: (u64::MAX, u64::MAX),
             });
         } else if let Some(pooled) = slot.as_mut()
             && pooled.uniforms_generation != uniforms_generation
@@ -163,7 +234,197 @@ impl PooledTexture {
                 BackdropBlurs::make_bind_group(device, layout, uniforms, sampler, &pooled.view);
             pooled.uniforms_generation = uniforms_generation;
         }
-        slot.as_ref().expect("the slot was just filled")
+        slot.as_mut().expect("the slot was just filled")
+    }
+
+    fn gauss_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        compute: &ComputeResources,
+        uniforms: &wgpu::Buffer,
+        uniforms_generation: u64,
+    ) -> &wgpu::BindGroup {
+        let generation = (uniforms_generation, compute.down_buf_generation);
+        if self.gauss_bind_group.is_none() || self.gauss_generation != generation {
+            self.gauss_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("backdrop_blur_compute_gauss_bg"),
+                layout: &compute.gauss_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: uniforms,
+                            offset: 0,
+                            size: NonZeroU64::new(UNIFORM_BINDING_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: compute.down_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.view),
+                    },
+                ],
+            }));
+            self.gauss_generation = generation;
+        }
+        self.gauss_bind_group.as_ref().expect("just created")
+    }
+}
+
+struct ComputeResources {
+    down_layout: wgpu::BindGroupLayout,
+    gauss_layout: wgpu::BindGroupLayout,
+    down_pipeline: wgpu::ComputePipeline,
+    gauss_pipeline: wgpu::ComputePipeline,
+    down_buf: wgpu::Buffer,
+    down_buf_generation: u64,
+}
+
+impl ComputeResources {
+    fn new(device: &wgpu::Device) -> Self {
+        let down_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop_blur_compute_down_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let gauss_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop_blur_compute_gauss_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let down_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop_blur_compute_down_pl"),
+            bind_group_layouts: &[Some(&down_layout)],
+            immediate_size: 0,
+        });
+        let gauss_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop_blur_compute_gauss_pl"),
+            bind_group_layouts: &[Some(&gauss_layout)],
+            immediate_size: 0,
+        });
+        let down_modules = ShaderModules::new(
+            device,
+            "backdrop_blur_down_shader",
+            include_str!("../backdrop_blur_down.wgsl"),
+            shader_modules::BACKDROP_BLUR_DOWN,
+        );
+        let gauss_modules = ShaderModules::new(
+            device,
+            "backdrop_blur_gauss_shader",
+            include_str!("../backdrop_blur_gauss.wgsl"),
+            shader_modules::BACKDROP_BLUR_GAUSS,
+        );
+        let down_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("backdrop_blur_compute_down"),
+            layout: Some(&down_pl),
+            module: down_modules.get("cs_down"),
+            entry_point: Some("cs_down"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let gauss_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("backdrop_blur_compute_gauss"),
+            layout: Some(&gauss_pl),
+            module: gauss_modules.get("cs_gaussian_hv"),
+            entry_point: Some("cs_gaussian_hv"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let down_buf = Self::create_down_buf(device, INITIAL_COMPUTE_TEXELS * 8);
+        Self {
+            down_layout,
+            gauss_layout,
+            down_pipeline,
+            gauss_pipeline,
+            down_buf,
+            down_buf_generation: 0,
+        }
+    }
+
+    fn create_down_buf(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("backdrop_blur_compute_down_buf"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn ensure_capacity(&mut self, device: &wgpu::Device, texels: u64) {
+        let needed = texels.max(1) * 8;
+        if self.down_buf.size() < needed {
+            self.down_buf = Self::create_down_buf(device, needed.next_power_of_two());
+            self.down_buf_generation = self.down_buf_generation.wrapping_add(1);
+        }
     }
 }
 
@@ -207,6 +468,7 @@ pub(super) struct BackdropBlurs {
     copy: wgpu::RenderPipeline,
     clear: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
+    compute: Option<ComputeResources>,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     uniforms_generation: u64,
@@ -217,7 +479,11 @@ pub(super) struct BackdropBlurs {
 }
 
 impl BackdropBlurs {
-    pub(super) fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        use_compute: bool,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("backdrop_blur_layout"),
             entries: &[
@@ -380,6 +646,7 @@ impl BackdropBlurs {
             ..Default::default()
         });
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let compute = use_compute.then(|| ComputeResources::new(device));
 
         Self {
             layout,
@@ -388,6 +655,7 @@ impl BackdropBlurs {
             copy,
             clear,
             add,
+            compute,
             sampler,
             uniforms: Self::create_uniforms(
                 device,
@@ -398,6 +666,11 @@ impl BackdropBlurs {
             staged: Vec::new(),
             slots: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_compute(&self) -> bool {
+        self.compute.is_some()
     }
 
     fn create_uniforms(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -524,18 +797,52 @@ impl BackdropBlurs {
         copy_viewport: Option<[f32; 2]>,
     ) -> (Vec<Blurred>, Option<FrameCopy>) {
         let frame_size = [frame.width() as f32, frame.height() as f32];
-        let frame_bind_group = Self::make_bind_group(
-            device,
-            &self.layout,
-            &self.uniforms,
-            &self.sampler,
-            frame_view,
-        );
+        let frame_texel = texel_size(frame);
+        let mut frame_bind_group: Option<wgpu::BindGroup> = None;
+        let get_frame_bg = |cache: &mut Option<wgpu::BindGroup>,
+                            layout: &wgpu::BindGroupLayout,
+                            uniforms: &wgpu::Buffer,
+                            sampler: &wgpu::Sampler|
+         -> wgpu::BindGroup {
+            cache
+                .get_or_insert_with(|| {
+                    Self::make_bind_group(device, layout, uniforms, sampler, frame_view)
+                })
+                .clone()
+        };
+
         let mut slots = std::mem::take(&mut self.slots);
         slots.resize_with(slots.len().max(blurs.len()), Slot::default);
 
+        struct ComputeJob {
+            slot_index: usize,
+            out_w: u32,
+            out_h: u32,
+            down_offset: u32,
+            gauss_offset: u32,
+            gauss_bind_group: wgpu::BindGroup,
+            blurred_index: usize,
+        }
+
         let mut blurred = Vec::with_capacity(blurs.len());
-        for (blur, slot) in blurs.iter().zip(&mut slots) {
+        let mut compute_plan: Vec<(
+            usize,
+            u32,
+            u32,
+            u32,
+            f32,
+            f32,
+            f32,
+            u32,
+            [[f32; 4]; 3],
+            &BackdropBlur,
+            gpui::Bounds<gpui::ScaledPixels>,
+        )> = Vec::new();
+        let mut total_compute_texels: u64 = 0;
+
+        let compute_available = self.compute.is_some();
+
+        for (slot_index, blur) in blurs.iter().enumerate() {
             let shown = blur.bounds.intersect(&blur.content_mask.bounds);
             if shown.is_empty() || blur.opacity <= 0.0 {
                 continue;
@@ -552,7 +859,39 @@ impl BackdropBlurs {
             }
             // Halve until the Gaussian left is a few texels wide.
             let levels = (sigma / 2.0).log2().floor().clamp(1.0, MAX_LEVELS as f32) as usize;
+            let shrink = 1u32 << levels;
+            let sigma_small = sigma / shrink as f32;
+            let raw_radius = if sigma_small > 0.0 {
+                (sigma_small * 2.0).ceil() as u32
+            } else {
+                0
+            };
 
+            if compute_available && raw_radius <= COMPUTE_MAX_RADIUS {
+                let src_w = (right - left) as u32;
+                let src_h = (bottom - top) as u32;
+                let out_w = src_w.div_ceil(shrink);
+                let out_h = src_h.div_ceil(shrink);
+                let (radius, weights) = discrete_gaussian_weights(sigma_small);
+                let buf_offset = total_compute_texels as u32;
+                total_compute_texels += u64::from(out_w) * u64::from(out_h);
+                compute_plan.push((
+                    slot_index,
+                    out_w,
+                    out_h,
+                    shrink,
+                    left,
+                    top,
+                    buf_offset as f32,
+                    radius,
+                    weights,
+                    blur,
+                    shown,
+                ));
+                continue;
+            }
+
+            let slot = &mut slots[slot_index];
             // Collapse sequential 2x halvings into direct box downsamples:
             // levels 1 -> 2x (1 pass), 2 -> 4x (1 pass), 3 -> 8x (1 pass),
             // 4 -> 4x then 4x (2 passes).
@@ -564,11 +903,12 @@ impl BackdropBlurs {
             };
 
             let mut size = ((right - left) as u32, (bottom - top) as u32);
-            let mut source_bg = frame_bind_group.clone();
+            let mut source_bg =
+                get_frame_bg(&mut frame_bind_group, &self.layout, &self.uniforms, &self.sampler);
             let mut src_origin = [left, top];
             let mut src_min_texel = [0.5f32, 0.5f32];
             let mut src_max_texel = [frame_size[0] - 0.5, frame_size[1] - 0.5];
-            let mut src_texel_size = texel_size(frame);
+            let mut src_texel_size = frame_texel;
             for (&(factor, tap_count), level) in steps.iter().zip(&mut slot.levels[..steps.len()]) {
                 size = (size.0.div_ceil(factor), size.1.div_ceil(factor));
                 let target = PooledTexture::fit(
@@ -578,6 +918,7 @@ impl BackdropBlurs {
                     &self.uniforms,
                     &self.sampler,
                     self.uniforms_generation,
+                    false,
                     size.0,
                     size.1,
                 );
@@ -625,14 +966,15 @@ impl BackdropBlurs {
                 &self.uniforms,
                 &self.sampler,
                 self.uniforms_generation,
+                false,
                 size.0,
                 size.1,
             );
             let scratch_view = scratch.view.clone();
             let scratch_bg = scratch.bind_group.clone();
             let scratch_texel_size = texel_size(&scratch.texture);
-            let shrink = (1u32 << levels) as f32;
-            let (center_weight, tap_count, taps) = gaussian_taps(sigma / shrink);
+            let shrink_f = shrink as f32;
+            let (center_weight, tap_count, taps) = gaussian_taps(sigma / shrink_f);
             let across = BlurPass {
                 uv_origin: [0.0, 0.0],
                 uv_scale: src_texel_size,
@@ -679,7 +1021,7 @@ impl BackdropBlurs {
                 min_texel: src_min_texel,
                 max_texel: src_max_texel,
                 texel_size: src_texel_size,
-                scale: 1.0 / shrink,
+                scale: 1.0 / shrink_f,
                 opacity: blur.opacity,
                 bounds_origin: [blur.bounds.origin.x.0, blur.bounds.origin.y.0],
                 bounds_size: [blur.bounds.size.width.0, blur.bounds.size.height.0],
@@ -698,7 +1040,163 @@ impl BackdropBlurs {
             });
         }
 
+        if !compute_plan.is_empty() {
+            let mut compute = self
+                .compute
+                .take()
+                .expect("compute_plan is only populated when compute is Some");
+            compute.ensure_capacity(device, total_compute_texels);
+
+            let down_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("backdrop_blur_compute_down_bg"),
+                layout: &compute.down_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.uniforms,
+                            offset: 0,
+                            size: NonZeroU64::new(UNIFORM_BINDING_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(frame_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: compute.down_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let mut jobs = Vec::with_capacity(compute_plan.len());
+            for (
+                slot_index,
+                out_w,
+                out_h,
+                shrink,
+                left,
+                top,
+                buf_offset_f,
+                radius,
+                weights,
+                blur,
+                shown,
+            ) in compute_plan
+            {
+                let buf_offset = buf_offset_f as u32;
+                let pooled = PooledTexture::fit(
+                    &mut slots[slot_index].levels[0],
+                    device,
+                    &self.layout,
+                    &self.uniforms,
+                    &self.sampler,
+                    self.uniforms_generation,
+                    true,
+                    out_w,
+                    out_h,
+                );
+                let out_texel = texel_size(&pooled.texture);
+                let out_sample_bg = pooled.bind_group.clone();
+                let gauss_bind_group = pooled
+                    .gauss_bind_group(device, &compute, &self.uniforms, self.uniforms_generation)
+                    .clone();
+                let shrink_f = shrink as f32;
+                let down_offset = self.push(&ComputeDownParams {
+                    uv_origin: [left * frame_texel[0], top * frame_texel[1]],
+                    uv_scale: [shrink_f * frame_texel[0], shrink_f * frame_texel[1]],
+                    min_uv: [0.5 * frame_texel[0], 0.5 * frame_texel[1]],
+                    max_uv: [
+                        (frame_size[0] - 0.5) * frame_texel[0],
+                        (frame_size[1] - 0.5) * frame_texel[1],
+                    ],
+                    step_uv: frame_texel,
+                    out_size: [out_w, out_h],
+                    factor: shrink,
+                    buf_offset,
+                    _pad: [0; 2],
+                });
+                let gauss_offset = self.push(&ComputeGaussParams {
+                    out_size: [out_w, out_h],
+                    radius,
+                    buf_offset,
+                    weights,
+                });
+                let radii = blur.corner_radii;
+                let comp_offset = self.push(&Composite {
+                    viewport_size: composite_viewport,
+                    origin: [left, top],
+                    min_texel: [0.5, 0.5],
+                    max_texel: [out_w as f32 - 0.5, out_h as f32 - 0.5],
+                    texel_size: out_texel,
+                    scale: 1.0 / shrink_f,
+                    opacity: blur.opacity,
+                    bounds_origin: [blur.bounds.origin.x.0, blur.bounds.origin.y.0],
+                    bounds_size: [blur.bounds.size.width.0, blur.bounds.size.height.0],
+                    draw_origin: [shown.origin.x.0, shown.origin.y.0],
+                    draw_size: [shown.size.width.0, shown.size.height.0],
+                    corner_radii: [
+                        radii.top_left.0,
+                        radii.top_right.0,
+                        radii.bottom_right.0,
+                        radii.bottom_left.0,
+                    ],
+                });
+                let blurred_index = blurred.len();
+                blurred.push(Blurred {
+                    bind_group: out_sample_bg,
+                    offset: comp_offset,
+                });
+                jobs.push(ComputeJob {
+                    slot_index,
+                    out_w,
+                    out_h,
+                    down_offset,
+                    gauss_offset,
+                    gauss_bind_group,
+                    blurred_index,
+                });
+            }
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("backdrop_blur_compute_down"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&compute.down_pipeline);
+                for job in &jobs {
+                    let _ = (job.slot_index, job.blurred_index);
+                    cpass.set_bind_group(0, &down_bind_group, &[job.down_offset]);
+                    cpass.dispatch_workgroups(job.out_w.div_ceil(8), job.out_h.div_ceil(8), 1);
+                }
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("backdrop_blur_compute_gauss"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&compute.gauss_pipeline);
+                for job in &jobs {
+                    cpass.set_bind_group(0, &job.gauss_bind_group, &[job.gauss_offset]);
+                    cpass.dispatch_workgroups(job.out_w.div_ceil(16), job.out_h.div_ceil(8), 1);
+                }
+            }
+
+            self.compute = Some(compute);
+        }
+
         let frame_copy = copy_viewport.map(|viewport| {
+            let bg = get_frame_bg(
+                &mut frame_bind_group,
+                &self.layout,
+                &self.uniforms,
+                &self.sampler,
+            );
             let record = BlurPass {
                 uv_origin: [0.0, 0.0],
                 uv_scale: [0.0, 0.0],
@@ -713,7 +1211,7 @@ impl BackdropBlurs {
             };
             let offset = self.push(&record);
             FrameCopy {
-                bind_group: frame_bind_group,
+                bind_group: bg,
                 offset,
             }
         });

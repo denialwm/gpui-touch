@@ -16,7 +16,12 @@ pub(crate) enum ShaderModules {
     SpirV {
         device: wgpu::Device,
         label: String,
-        modules: Vec<(&'static str, &'static [u32], OnceCell<wgpu::ShaderModule>)>,
+        modules: Vec<(
+            &'static str,
+            [u32; 3],
+            &'static [u32],
+            OnceCell<wgpu::ShaderModule>,
+        )>,
     },
 }
 
@@ -27,7 +32,7 @@ impl ShaderModules {
         device: &wgpu::Device,
         label: &str,
         wgsl: &'static str,
-        spirv: &'static [(&'static str, &'static [u32])],
+        spirv: &'static [(&'static str, [u32; 3], &'static [u32])],
     ) -> Self {
         if !device
             .features()
@@ -43,7 +48,7 @@ impl ShaderModules {
             label: label.to_owned(),
             modules: spirv
                 .iter()
-                .map(|&(entry_point, words)| (entry_point, words, OnceCell::new()))
+                .map(|&(entry_point, wg, words)| (entry_point, wg, words, OnceCell::new()))
                 .collect(),
         }
     }
@@ -57,9 +62,9 @@ impl ShaderModules {
                 label,
                 modules,
             } => {
-                let (name, words, module) = modules
+                let (name, wg, words, module) = modules
                     .iter()
-                    .find(|(name, _, _)| *name == entry_point)
+                    .find(|(name, _, _, _)| *name == entry_point)
                     .unwrap_or_else(|| panic!("no shader entry point {entry_point}"));
                 module.get_or_init(|| {
                     // SAFETY: naga wrote and validated this module from the
@@ -71,7 +76,7 @@ impl ShaderModules {
                                 // wgpu finds a pipeline's entry points here.
                                 entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
                                     name: Cow::Borrowed(name),
-                                    workgroup_size: (0, 0, 0),
+                                    workgroup_size: (wg[0], wg[1], wg[2]),
                                 }]),
                                 spirv: Some(Cow::Borrowed(words)),
                                 ..Default::default()
